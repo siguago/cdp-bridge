@@ -1,0 +1,454 @@
+use tauri::{AppHandle, State};
+
+use crate::chrome::{ChromeStatus, InstanceStatus};
+use crate::config::{AppConfig, ChromeInstance};
+use crate::error::{AppError, Result};
+use crate::state::AppState;
+use crate::tunnel::client::TunnelStatus;
+use crate::tunnel::SessionInfo;
+
+// ============================================================================
+// Chrome 实例管理命令
+// ============================================================================
+
+/// 获取所有 Chrome 实例列表
+#[tauri::command]
+pub async fn get_chrome_instances(state: State<'_, AppState>) -> Result<Vec<ChromeInstance>> {
+    let db = state.database.lock();
+    db.get_all_instances()
+}
+
+/// 获取所有实例的状态
+#[tauri::command]
+pub async fn get_all_instance_status(state: State<'_, AppState>) -> Result<Vec<InstanceStatus>> {
+    let instances = {
+        let db = state.database.lock();
+        db.get_all_instances()?
+    };
+
+    let mut statuses = Vec::new();
+    for instance in &instances {
+        let status = state.chrome_manager.get_instance_status(instance).await;
+        statuses.push(status);
+    }
+
+    Ok(statuses)
+}
+
+/// 创建新的 Chrome 实例
+#[tauri::command]
+pub async fn create_chrome_instance(
+    state: State<'_, AppState>,
+    name: String,
+    port: u16,
+    user_data_dir: Option<String>,
+    auto_start: Option<bool>,
+) -> Result<ChromeInstance> {
+    tracing::info!("Creating Chrome instance: {} on port {}", name, port);
+
+    let instance = ChromeInstance::new(name, port, user_data_dir, auto_start.unwrap_or(false));
+    let instance_clone = instance.clone();
+
+    {
+        let db = state.database.lock();
+        db.insert_instance(&instance)?;
+    }
+
+    // 同步更新内存中的配置
+    state.reload_config();
+
+    Ok(instance_clone)
+}
+
+/// 删除 Chrome 实例
+#[tauri::command]
+pub async fn delete_chrome_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<bool> {
+    tracing::info!("Deleting Chrome instance: {}", instance_id);
+
+    // 先停止实例（如果正在运行）
+    state.chrome_manager.stop_instance(&instance_id).await?;
+
+    let removed = {
+        let db = state.database.lock();
+        db.delete_instance(&instance_id)?
+    };
+
+    if removed {
+        // 检查是否删除的是活动实例
+        let config = state.config.read();
+        if config.active_instance_id.as_deref() == Some(&instance_id) {
+            drop(config);
+            // 切换到默认实例
+            let db = state.database.lock();
+            if let Ok(Some(default_inst)) = db.get_default_instance() {
+                let _ = db.set_config_value("active_instance_id", &default_inst.id);
+            }
+        }
+        // 同步更新内存中的配置
+        state.reload_config();
+    }
+
+    Ok(removed)
+}
+
+/// 更新 Chrome 实例
+#[tauri::command]
+pub async fn update_chrome_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+    name: String,
+    port: u16,
+    auto_start: Option<bool>,
+) -> Result<bool> {
+    tracing::info!("Updating Chrome instance: {} -> {} on port {}", instance_id, name, port);
+
+    let updated = {
+        let db = state.database.lock();
+        db.update_instance(&instance_id, &name, port, auto_start.unwrap_or(false))?
+    };
+
+    if updated {
+        // 同步更新内存中的配置
+        state.reload_config();
+    }
+
+    Ok(updated)
+}
+
+/// 切换自动启动状态
+#[tauri::command]
+pub async fn toggle_auto_start(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<bool> {
+    tracing::info!("Toggling auto_start for instance: {}", instance_id);
+
+    let toggled = {
+        let db = state.database.lock();
+        db.toggle_auto_start(&instance_id)?
+    };
+
+    if toggled {
+        // 同步更新内存中的配置
+        state.reload_config();
+    }
+
+    Ok(toggled)
+}
+
+/// 获取所有自动启动的实例
+#[tauri::command]
+pub async fn get_auto_start_instances(state: State<'_, AppState>) -> Result<Vec<ChromeInstance>> {
+    let db = state.database.lock();
+    db.get_auto_start_instances()
+}
+
+/// 启动指定的 Chrome 实例
+#[tauri::command]
+pub async fn start_chrome_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<()> {
+    tracing::info!("IPC: start_chrome_instance {}", instance_id);
+
+    let instance = {
+        let db = state.database.lock();
+        db.get_instance(&instance_id)?
+    };
+
+    match instance {
+        Some(inst) => state.chrome_manager.start_instance(&inst).await,
+        None => Err(AppError::ChromeStartFailed(format!(
+            "Instance not found: {}",
+            instance_id
+        ))),
+    }
+}
+
+/// 停止指定的 Chrome 实例
+#[tauri::command]
+pub async fn stop_chrome_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<()> {
+    tracing::info!("IPC: stop_chrome_instance {}", instance_id);
+    state.chrome_manager.stop_instance(&instance_id).await
+}
+
+/// 获取指定实例的状态
+#[tauri::command]
+pub async fn get_instance_status(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<InstanceStatus> {
+    let instance = {
+        let db = state.database.lock();
+        db.get_instance(&instance_id)?
+    };
+
+    match instance {
+        Some(inst) => Ok(state.chrome_manager.get_instance_status(&inst).await),
+        None => Err(AppError::ChromeStartFailed(format!(
+            "Instance not found: {}",
+            instance_id
+        ))),
+    }
+}
+
+/// 设置活动实例
+#[tauri::command]
+pub async fn set_active_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<bool> {
+    tracing::info!("Setting active instance: {}", instance_id);
+
+    // 验证实例存在
+    let exists = {
+        let db = state.database.lock();
+        db.get_instance(&instance_id)?.is_some()
+    };
+
+    if !exists {
+        return Ok(false);
+    }
+
+    {
+        let db = state.database.lock();
+        db.set_config_value("active_instance_id", &instance_id)?;
+    }
+
+    // 同步更新内存中的配置
+    state.reload_config();
+
+    Ok(true)
+}
+
+// ============================================================================
+// 旧的兼容命令（操作活动实例）
+// ============================================================================
+
+/// 启动活动实例的 Chrome
+#[tauri::command]
+pub async fn start_chrome(state: State<'_, AppState>) -> Result<()> {
+    tracing::info!("IPC: start_chrome (active instance)");
+
+    let instance = {
+        let config = state.config.read();
+        config.get_active_instance().cloned()
+    };
+
+    match instance {
+        Some(inst) => state.chrome_manager.start_instance(&inst).await,
+        None => Err(AppError::ChromeStartFailed("No active instance".to_string())),
+    }
+}
+
+/// 停止活动实例的 Chrome
+#[tauri::command]
+pub async fn stop_chrome(state: State<'_, AppState>) -> Result<()> {
+    tracing::info!("IPC: stop_chrome (active instance)");
+
+    let instance_id = {
+        let config = state.config.read();
+        config.active_instance_id.clone()
+    };
+
+    match instance_id {
+        Some(id) => state.chrome_manager.stop_instance(&id).await,
+        None => Ok(()),
+    }
+}
+
+/// 获取活动实例的 Chrome 状态
+#[tauri::command]
+pub async fn get_chrome_status(state: State<'_, AppState>) -> Result<ChromeStatus> {
+    let instance = {
+        let config = state.config.read();
+        config.get_active_instance().cloned()
+    };
+
+    match instance {
+        Some(inst) => {
+            let status = state.chrome_manager.get_instance_status(&inst).await;
+            Ok(ChromeStatus::from(status))
+        }
+        None => Ok(ChromeStatus {
+            running: false,
+            port: 9222,
+            tab_count: 0,
+            targets: vec![],
+        }),
+    }
+}
+
+// ============================================================================
+// 隧道命令
+// ============================================================================
+
+/// 连接到隧道服务器
+#[tauri::command]
+pub async fn connect_tunnel(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+    auth_key: String,
+) -> Result<()> {
+    tracing::info!("IPC: connect_tunnel to {}", server_url);
+
+    let (client_name, chrome_port) = {
+        let config = state.config.read();
+        let port = config
+            .get_active_instance()
+            .map(|i| i.port)
+            .unwrap_or(9222);
+        (config.client_name.clone(), port)
+    };
+
+    state
+        .tunnel_client
+        .connect(
+            &server_url,
+            &auth_key,
+            &client_name,
+            chrome_port,
+            Some(app_handle),
+            Some(state.chrome_manager.clone()),
+            Some(state.config.clone()),
+        )
+        .await
+}
+
+/// 断开隧道连接
+#[tauri::command]
+pub async fn disconnect_tunnel(state: State<'_, AppState>) -> Result<()> {
+    tracing::info!("IPC: disconnect_tunnel");
+    state.tunnel_client.disconnect().await
+}
+
+/// 获取隧道状态
+#[tauri::command]
+pub async fn get_tunnel_status(state: State<'_, AppState>) -> Result<TunnelStatus> {
+    let tunnel_state = state.tunnel_client.get_state();
+    Ok(TunnelStatus::from(tunnel_state))
+}
+
+/// 获取隧道会话列表
+#[tauri::command]
+pub async fn get_tunnel_sessions(state: State<'_, AppState>) -> Result<Vec<SessionInfo>> {
+    Ok(state.tunnel_client.get_sessions())
+}
+
+/// 测试隧道连接结果
+#[derive(serde::Serialize)]
+pub struct TestConnectionResult {
+    pub success: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// 测试隧道服务器连接（不实际连接，只验证可达性）
+#[tauri::command]
+pub async fn test_tunnel_connection(
+    server_url: String,
+    auth_key: String,
+) -> Result<TestConnectionResult> {
+    use std::time::Instant;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    tracing::info!("IPC: test_tunnel_connection to {}", server_url);
+
+    let start = Instant::now();
+
+    // 构建 WebSocket 请求
+    let mut request = match server_url.into_client_request() {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(TestConnectionResult {
+                success: false,
+                latency_ms: None,
+                error: Some(format!("Invalid URL: {}", e)),
+            });
+        }
+    };
+
+    // 添加认证头
+    request.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", auth_key).parse().unwrap(),
+    );
+
+    // 尝试连接（5秒超时）
+    let connect_result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio_tungstenite::connect_async(request),
+    )
+    .await;
+
+    match connect_result {
+        Ok(Ok((ws_stream, _))) => {
+            let latency = start.elapsed().as_millis() as u64;
+
+            // 立即关闭连接
+            drop(ws_stream);
+
+            Ok(TestConnectionResult {
+                success: true,
+                latency_ms: Some(latency),
+                error: None,
+            })
+        }
+        Ok(Err(e)) => Ok(TestConnectionResult {
+            success: false,
+            latency_ms: None,
+            error: Some(format!("Connection failed: {}", e)),
+        }),
+        Err(_) => Ok(TestConnectionResult {
+            success: false,
+            latency_ms: None,
+            error: Some("Connection timeout (5s)".to_string()),
+        }),
+    }
+}
+
+// ============================================================================
+// 配置命令
+// ============================================================================
+
+/// 获取应用配置
+#[tauri::command]
+pub async fn get_config(state: State<'_, AppState>) -> Result<AppConfig> {
+    // 重新从数据库加载以确保最新
+    state.reload_config();
+    let config = state.config.read().clone();
+    Ok(config)
+}
+
+/// 保存应用配置
+#[tauri::command]
+pub async fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<()> {
+    tracing::info!("IPC: save_config");
+
+    // 同步到数据库
+    state.sync_config_to_db(&config)?;
+
+    // 更新内存中的配置
+    *state.config.write() = config;
+
+    Ok(())
+}
+
+// ============================================================================
+// 工具命令
+// ============================================================================
+
+/// 获取 Chrome 实例的默认基础目录
+#[tauri::command]
+pub fn get_chrome_profiles_base_dir() -> String {
+    crate::config::chrome_instances_base_dir()
+        .to_string_lossy()
+        .to_string()
+}
