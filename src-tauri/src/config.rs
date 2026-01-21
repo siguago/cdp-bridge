@@ -83,6 +83,7 @@ impl ChromeInstance {
     }
 
     /// 获取规范化后的用户数据目录（用于显示）
+    #[allow(dead_code)] // Useful for UI display
     pub fn normalized_user_data_dir(&self) -> String {
         normalize_path_separators(&self.user_data_dir)
     }
@@ -128,6 +129,7 @@ impl Default for AppConfig {
     }
 }
 
+#[allow(dead_code)] // Legacy file-based config methods, kept for potential future use
 impl AppConfig {
     fn config_dir() -> PathBuf {
         dirs::config_dir()

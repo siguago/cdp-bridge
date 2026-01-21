@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, inject } from 'vue'
+import { inject, computed } from 'vue'
 import { useRouter } from 'vue-router'
-import { useChromeStore } from '../stores/chrome'
-import { useTunnelStore } from '../stores/tunnel'
+import { useChromeStore } from '@/stores/chrome'
+import { useTunnelStore } from '@/stores/tunnel'
+import SystemStatusCard from '@/components/home/SystemStatusCard.vue'
+import NavigationCard from '@/components/home/NavigationCard.vue'
 
 const router = useRouter()
 const chromeStore = useChromeStore()
@@ -10,27 +12,49 @@ const tunnelStore = useTunnelStore()
 
 const openSettings = inject<() => void>('openSettings', () => {})
 
-const chromeStatus = computed(() => {
-  if (chromeStore.error) return 'error'
-  if (chromeStore.loading) return 'connecting'
-  if (chromeStore.anyRunning) return 'running'
-  return 'stopped'
-})
-
-const serverStatus = computed(() => {
-  if (tunnelStore.error) return 'error'
-  if (tunnelStore.loading) return 'connecting'
-  if (tunnelStore.connected) return 'connected'
-  return 'disconnected'
-})
-
-// Count running instances
-const runningInstanceCount = computed(() => {
+// Chrome 状态
+const runningCount = computed(() => {
   let count = 0
   for (const status of chromeStore.instanceStatuses.values()) {
     if (status.running) count++
   }
   return count
+})
+
+const chromeStatus = computed<'running' | 'stopped' | 'error' | 'connecting'>(() => {
+  if (chromeStore.error) return 'error'
+  if (chromeStore.loading) return 'connecting'
+  if (runningCount.value > 0) return 'running'
+  return 'stopped'
+})
+
+const chromeSubtitle = computed(() => {
+  if (chromeStore.instances.length === 0) return '暂无实例，点击创建'
+  if (chromeStore.loading) return '加载中...'
+  if (chromeStore.error) return chromeStore.error
+  return `${runningCount.value}/${chromeStore.instances.length} 实例运行中`
+})
+
+// 服务器状态
+const serverStatus = computed<'running' | 'stopped' | 'error' | 'connecting'>(() => {
+  if (tunnelStore.error) return 'error'
+  if (tunnelStore.loading || tunnelStore.reconnecting) return 'connecting'
+  if (tunnelStore.connected) return 'running'
+  return 'stopped'
+})
+
+const serverSubtitle = computed(() => {
+  if (tunnelStore.loading) return '连接中...'
+  if (tunnelStore.reconnecting) return `重连中 (第 ${tunnelStore.reconnectAttempts} 次)`
+  if (tunnelStore.error) return tunnelStore.error
+  if (tunnelStore.connected) {
+    const latency = tunnelStore.latency ? `${tunnelStore.latency}ms` : ''
+    const url = tunnelStore.serverUrl || ''
+    // 截断长 URL
+    const shortUrl = url.length > 25 ? url.substring(0, 22) + '...' : url
+    return latency ? `${shortUrl} · ${latency}` : shortUrl
+  }
+  return '未连接'
 })
 
 function goToInstances() {
@@ -55,71 +79,46 @@ function goToServer() {
     </header>
 
     <main class="page-content">
-      <!-- Status Overview -->
+      <!-- 系统状态卡片 -->
       <section class="section">
-        <div class="grid grid-cols-2 gap-3">
-          <!-- Chrome Status Card -->
-          <div class="card cursor-pointer" @click="goToInstances">
-            <div class="flex items-center gap-2 mb-2">
-              <span
-                class="status-dot"
-                :class="{
-                  'status-dot-running': chromeStatus === 'running',
-                  'status-dot-stopped': chromeStatus === 'stopped',
-                  'status-dot-error': chromeStatus === 'error',
-                  'status-dot-connecting': chromeStatus === 'connecting'
-                }"
-              />
-              <span class="text-sm font-medium">Chrome</span>
-            </div>
-            <div class="text-xs" style="color: var(--text-secondary)">
-              <template v-if="chromeStatus === 'running'">
-                {{ runningInstanceCount }} 个实例运行中
-              </template>
-              <template v-else-if="chromeStatus === 'connecting'">
-                连接中...
-              </template>
-              <template v-else-if="chromeStatus === 'error'">
-                {{ chromeStore.error }}
-              </template>
-              <template v-else>
-                未运行
-              </template>
-            </div>
-          </div>
-
-          <!-- Server Status Card -->
-          <div class="card cursor-pointer" @click="goToServer">
-            <div class="flex items-center gap-2 mb-2">
-              <span
-                class="status-dot"
-                :class="{
-                  'status-dot-running': serverStatus === 'connected',
-                  'status-dot-stopped': serverStatus === 'disconnected',
-                  'status-dot-error': serverStatus === 'error',
-                  'status-dot-connecting': serverStatus === 'connecting'
-                }"
-              />
-              <span class="text-sm font-medium">服务器</span>
-            </div>
-            <div class="text-xs" style="color: var(--text-secondary)">
-              <template v-if="serverStatus === 'connected'">
-                延迟: {{ tunnelStore.latency ?? '-' }}ms
-              </template>
-              <template v-else-if="serverStatus === 'connecting'">
-                连接中...
-              </template>
-              <template v-else-if="serverStatus === 'error'">
-                {{ tunnelStore.error }}
-              </template>
-              <template v-else>
-                未连接
-              </template>
-            </div>
-          </div>
-        </div>
+        <SystemStatusCard />
       </section>
 
+      <!-- 导航入口 -->
+      <section class="section">
+        <div class="nav-section-title">快捷入口</div>
+        <div class="nav-cards">
+          <NavigationCard
+            title="Chrome 实例"
+            :subtitle="chromeSubtitle"
+            :status="chromeStatus"
+            @click="goToInstances"
+          />
+          <NavigationCard
+            title="服务器连接"
+            :subtitle="serverSubtitle"
+            :status="serverStatus"
+            @click="goToServer"
+          />
+        </div>
+      </section>
     </main>
   </div>
 </template>
+
+<style scoped>
+.nav-section-title {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 12px;
+}
+
+.nav-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+</style>

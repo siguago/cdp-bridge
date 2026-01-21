@@ -8,6 +8,7 @@ pub enum AppError {
     #[error("Chrome failed to start: {0}")]
     ChromeStartFailed(String),
 
+    #[allow(dead_code)] // Available for future use
     #[error("Chrome is not running")]
     ChromeNotRunning,
 
@@ -29,6 +30,7 @@ pub enum AppError {
     #[error("Tunnel authentication failed: {0}")]
     TunnelAuthFailed(String),
 
+    #[allow(dead_code)] // Available for future use
     #[error("Tunnel not connected")]
     TunnelNotConnected,
 

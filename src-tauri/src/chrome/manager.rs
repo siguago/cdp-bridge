@@ -98,6 +98,7 @@ fn is_port_available(port: u16) -> bool {
 struct RunningChrome {
     /// 如果是本程序启动的，有进程句柄；如果是外部启动的，为 None
     process: Option<Child>,
+    #[allow(dead_code)] // Used for debugging/logging
     instance_id: String,
     port: u16,
 }
@@ -434,6 +435,7 @@ impl ChromeManager {
     }
 
     /// 获取所有运行中实例的 ID
+    #[allow(dead_code)] // May be used in future features
     pub fn get_running_instance_ids(&self) -> Vec<String> {
         let processes = self.processes.read();
         processes.keys().cloned().collect()
@@ -515,6 +517,7 @@ pub struct InstanceStatus {
 }
 
 /// 旧的 ChromeStatus 保持兼容
+#[allow(dead_code)] // Kept for backward compatibility
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChromeStatus {
@@ -524,6 +527,7 @@ pub struct ChromeStatus {
     pub targets: Vec<crate::cdp::ChromeTarget>,
 }
 
+#[allow(dead_code)] // Kept for backward compatibility
 impl From<InstanceStatus> for ChromeStatus {
     fn from(status: InstanceStatus) -> Self {
         Self {

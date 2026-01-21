@@ -35,6 +35,7 @@ pub struct TunnelState {
 
 /// Chrome instance registration info
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // Fields used for tracking registered Chrome instances
 struct ChromeRegistration {
     chrome_id: String,
     host: String,
@@ -43,9 +44,9 @@ struct ChromeRegistration {
 }
 
 /// Active TCP connection to Chrome
+#[allow(dead_code)] // Fields used for tracking active TCP connections
 struct TcpConnection {
     connection_id: String,
-    #[allow(dead_code)]
     chrome_id: String,
     tx: mpsc::Sender<Vec<u8>>,
 }
@@ -588,8 +589,8 @@ impl TunnelClient {
                             let chrome_registrations_inner = chrome_registrations.clone();
                             let tcp_connections_inner = tcp_connections.clone();
                             let manually_disconnected_inner = manually_disconnected.clone();
-                            let reconnect_params_inner = reconnect_params.clone();
-                            let shutdown_inner = shutdown.clone();
+                            let _reconnect_params_inner = reconnect_params.clone();
+                            let _shutdown_inner = shutdown.clone();
                             let app_handle_inner = app_handle.clone();
 
                             // Run message loop (this will block until disconnected)
@@ -1025,6 +1026,7 @@ impl TunnelClient {
     }
 
     /// Register a Chrome instance
+    #[allow(dead_code)] // Will be used when Chrome registration feature is implemented
     pub async fn register_chrome(&self, chrome_id: &str, host: &str, port: u16) -> Result<()> {
         let sender = self.sender.read().clone();
         if let Some(tx) = sender {
@@ -1113,6 +1115,7 @@ impl TunnelClient {
     }
 
     /// Send state sync message on reconnect (Phase 1.1)
+    #[allow(dead_code)] // Will be used when state sync feature is implemented
     async fn send_state_sync(
         sender: &Arc<RwLock<Option<mpsc::Sender<TunnelMessage>>>>,
         state: &Arc<RwLock<TunnelState>>,
@@ -1148,6 +1151,7 @@ impl TunnelClient {
     }
 
     /// Unregister a Chrome instance
+    #[allow(dead_code)] // Will be used when Chrome registration feature is implemented
     pub async fn unregister_chrome(&self, chrome_id: &str) -> Result<()> {
         let sender = self.sender.read().clone();
         if let Some(tx) = sender {

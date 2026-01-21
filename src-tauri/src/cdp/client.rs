@@ -8,18 +8,21 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::error::{AppError, Result};
 
-use super::protocol::{CDPEvent, CDPMessage, CDPRequest, CDPResponse, ChromeTarget};
+use super::protocol::{CDPMessage, CDPRequest, CDPResponse, ChromeTarget};
 
 /// Callback for CDP messages (used for tunneling)
 /// Called when responses or events need to be forwarded
+#[allow(dead_code)] // May be used for future CDP tunneling features
 pub type CDPMessageCallback = Arc<dyn Fn(CDPMessage) + Send + Sync>;
 
+#[allow(dead_code)] // CDPClient methods except get_targets are for future use
 pub struct CDPClient {
     sender: mpsc::Sender<String>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<CDPResponse>>>>,
 }
 
+#[allow(dead_code)] // CDPClient methods except get_targets are for future use
 impl CDPClient {
     /// Connect to Chrome CDP via WebSocket
     pub async fn connect(port: u16) -> Result<Self> {

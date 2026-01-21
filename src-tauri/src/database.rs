@@ -1,4 +1,4 @@
-use rusqlite::{Connection, Result as SqliteResult, params};
+use rusqlite::{Connection, params};
 use std::path::PathBuf;
 
 use crate::config::ChromeInstance;
@@ -231,6 +231,7 @@ impl Database {
     }
 
     /// 删除配置值
+    #[allow(dead_code)] // Available for future use
     pub fn delete_config_value(&self, key: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM app_config WHERE key = ?",
@@ -277,6 +278,7 @@ impl Database {
 
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)] // Used for JSON deserialization
         struct OldChromeInstance {
             id: String,
             name: String,
