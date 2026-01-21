@@ -14,8 +14,9 @@ use crate::chrome::ChromeManager;
 use crate::config::AppConfig;
 use crate::error::{AppError, Result};
 use crate::proto::{
-    tunnel_message::Payload, Auth, AuthResult, ChromeRegistered, Close, CloseReason, Connect,
-    ConnectAck, Data, Heartbeat, HeartbeatAck, RegisterChrome, TunnelMessage, UnregisterChrome,
+    tunnel_message::Payload, Auth, AuthResult, ChromeRegistered, ChromeStateInfo, Close,
+    CloseReason, Connect, ConnectAck, Data, Heartbeat, HeartbeatAck, HealthCheck,
+    HealthCheckResult, RegisterChrome, StateSync, StateSyncAck, TunnelMessage, UnregisterChrome,
 };
 
 /// Tunnel connection state
@@ -29,6 +30,7 @@ pub struct TunnelState {
     pub server_url: Option<String>,
     pub last_heartbeat: Option<u64>,
     pub latency_ms: Option<u64>,
+    pub state_version: u64,
 }
 
 /// Chrome instance registration info
@@ -135,13 +137,22 @@ impl TunnelClient {
         tracing::info!("WebSocket connected, sending auth...");
         let (mut write, mut read) = ws_stream.split();
 
-        // Send authentication
+        // Send authentication with HMAC signature (Phase 2.2)
+        let timestamp = current_timestamp();
+        let nonce = generate_nonce();
+        let signature = generate_hmac_signature(
+            &params.auth_key,
+            &nonce,
+            timestamp,
+            &params.bridge_name,
+        );
         let auth_msg = TunnelMessage {
             payload: Some(Payload::Auth(Auth {
-                key: params.auth_key.clone(),
+                key: signature,
                 bridge_name: params.bridge_name.clone(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                timestamp: current_timestamp(),
+                timestamp,
+                nonce,
             })),
         };
         let auth_bytes = auth_msg.encode_to_vec();
@@ -452,13 +463,22 @@ impl TunnelClient {
                 Ok((ws_stream, _)) => {
                     let (mut write, mut read) = ws_stream.split();
 
-                    // Send authentication
+                    // Send authentication with HMAC signature (Phase 2.2)
+                    let timestamp = current_timestamp();
+                    let nonce = generate_nonce();
+                    let signature = generate_hmac_signature(
+                        &params.auth_key,
+                        &nonce,
+                        timestamp,
+                        &params.bridge_name,
+                    );
                     let auth_msg = TunnelMessage {
                         payload: Some(Payload::Auth(Auth {
-                            key: params.auth_key.clone(),
+                            key: signature,
                             bridge_name: params.bridge_name.clone(),
                             version: env!("CARGO_PKG_VERSION").to_string(),
-                            timestamp: current_timestamp(),
+                            timestamp,
+                            nonce,
                         })),
                     };
                     let auth_bytes = auth_msg.encode_to_vec();
@@ -804,6 +824,54 @@ impl TunnelClient {
                 );
             }
 
+            Some(Payload::StateSyncAck(StateSyncAck {
+                success,
+                server_version,
+                missing_chrome_ids,
+                stale_chrome_ids,
+            })) => {
+                // Handle state sync acknowledgment (Phase 1.1)
+                tracing::info!(
+                    "StateSyncAck: success={}, server_version={}, missing={:?}, stale={:?}",
+                    success,
+                    server_version,
+                    missing_chrome_ids,
+                    stale_chrome_ids
+                );
+                if success {
+                    state.write().state_version = server_version;
+                }
+                // TODO: Re-register missing Chrome instances if needed
+            }
+
+            Some(Payload::HealthCheck(HealthCheck {
+                chrome_id,
+                check_connectivity,
+                timeout_ms,
+            })) => {
+                // Handle health check request from server (Phase 1.2)
+                let sender_clone = sender.clone();
+                let chrome_registrations_clone = chrome_registrations.clone();
+
+                tokio::spawn(async move {
+                    let result = Self::perform_health_check(
+                        &chrome_id,
+                        check_connectivity,
+                        timeout_ms,
+                        &chrome_registrations_clone,
+                    )
+                    .await;
+
+                    let tx = sender_clone.read().clone();
+                    if let Some(tx) = tx {
+                        let msg = TunnelMessage {
+                            payload: Some(Payload::HealthCheckResult(result)),
+                        };
+                        let _ = tx.send(msg).await;
+                    }
+                });
+            }
+
             _ => {
                 tracing::debug!("Unhandled tunnel message");
             }
@@ -836,13 +904,17 @@ impl TunnelClient {
         let sender_read = sender.clone();
         let tcp_connections_read = tcp_connections.clone();
 
-        // Spawn read task (Chrome → Server)
+        // Spawn read task (Chrome → Server) with dynamic buffer (Phase 3.2)
         let read_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
+            let mut dynamic_buffer = DynamicBuffer::new();
             loop {
+                let mut buf = dynamic_buffer.get_buffer();
                 match read_half.read(&mut buf).await {
                     Ok(0) => break, // EOF
                     Ok(n) => {
+                        // Adjust buffer size based on read amount
+                        dynamic_buffer.adjust_for_read(n);
+
                         // Send data to server
                         let tx = sender_read.read().clone();
                         if let Some(tx) = tx {
@@ -953,6 +1025,99 @@ impl TunnelClient {
         }
     }
 
+    /// Perform health check on a Chrome instance (Phase 1.2)
+    async fn perform_health_check(
+        chrome_id: &str,
+        check_connectivity: bool,
+        timeout_ms: u32,
+        chrome_registrations: &Arc<RwLock<HashMap<String, ChromeRegistration>>>,
+    ) -> HealthCheckResult {
+        let reg = chrome_registrations.read().get(chrome_id).cloned();
+
+        let Some(reg) = reg else {
+            return HealthCheckResult {
+                chrome_id: chrome_id.to_string(),
+                healthy: false,
+                latency_ms: 0,
+                error: "Chrome not registered".to_string(),
+            };
+        };
+
+        if !check_connectivity {
+            // Just check if registration exists
+            return HealthCheckResult {
+                chrome_id: chrome_id.to_string(),
+                healthy: true,
+                latency_ms: 0,
+                error: String::new(),
+            };
+        }
+
+        // Actually test TCP connectivity
+        let start = std::time::Instant::now();
+        let addr = format!("{}:{}", reg.host, reg.port);
+        let timeout = Duration::from_millis(timeout_ms as u64);
+
+        match tokio::time::timeout(timeout, TcpStream::connect(&addr)).await {
+            Ok(Ok(_stream)) => {
+                let latency = start.elapsed().as_millis() as u32;
+                HealthCheckResult {
+                    chrome_id: chrome_id.to_string(),
+                    healthy: true,
+                    latency_ms: latency,
+                    error: String::new(),
+                }
+            }
+            Ok(Err(e)) => HealthCheckResult {
+                chrome_id: chrome_id.to_string(),
+                healthy: false,
+                latency_ms: 0,
+                error: format!("Connection failed: {}", e),
+            },
+            Err(_) => HealthCheckResult {
+                chrome_id: chrome_id.to_string(),
+                healthy: false,
+                latency_ms: 0,
+                error: format!("Connection timeout ({}ms)", timeout_ms),
+            },
+        }
+    }
+
+    /// Send state sync message on reconnect (Phase 1.1)
+    async fn send_state_sync(
+        sender: &Arc<RwLock<Option<mpsc::Sender<TunnelMessage>>>>,
+        state: &Arc<RwLock<TunnelState>>,
+        chrome_registrations: &Arc<RwLock<HashMap<String, ChromeRegistration>>>,
+    ) {
+        let chrome_states: Vec<ChromeStateInfo> = chrome_registrations
+            .read()
+            .values()
+            .map(|reg| ChromeStateInfo {
+                chrome_id: reg.chrome_id.clone(),
+                host: reg.host.clone(),
+                port: reg.port as u32,
+                online: true,
+                active_connections: 0,
+                registered_at: current_timestamp(),
+            })
+            .collect();
+
+        let version = state.read().state_version;
+
+        let tx = sender.read().clone();
+        if let Some(tx) = tx {
+            let msg = TunnelMessage {
+                payload: Some(Payload::StateSync(StateSync {
+                    version,
+                    chrome_states,
+                    is_full_sync: true,
+                })),
+            };
+            let _ = tx.send(msg).await;
+            tracing::info!("Sent StateSync with version {}", version);
+        }
+    }
+
     /// Unregister a Chrome instance
     pub async fn unregister_chrome(&self, chrome_id: &str) -> Result<()> {
         let sender = self.sender.read().clone();
@@ -985,6 +1150,85 @@ fn current_timestamp() -> u64 {
         .as_millis() as u64
 }
 
+/// Generate a random nonce for HMAC authentication
+fn generate_nonce() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let bytes: [u8; 16] = rng.gen();
+    hex::encode(bytes)
+}
+
+/// Generate HMAC signature for authentication (Phase 2.2)
+fn generate_hmac_signature(key: &str, nonce: &str, timestamp: u64, bridge_name: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    type HmacSha256 = Hmac<Sha256>;
+
+    let message = format!("{}:{}:{}", nonce, timestamp, bridge_name);
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes())
+        .expect("HMAC can take key of any size");
+    mac.update(message.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Dynamic buffer configuration (Phase 3.2)
+struct DynamicBuffer {
+    size: usize,
+    min_size: usize,
+    max_size: usize,
+    growth_factor: f32,
+    shrink_factor: f32,
+    last_resize: std::time::Instant,
+    resize_cooldown: Duration,
+    total_bytes: u64,
+    resize_count: u32,
+}
+
+impl DynamicBuffer {
+    fn new() -> Self {
+        Self {
+            size: 65536,         // 64KB default
+            min_size: 4096,      // 4KB min
+            max_size: 1048576,   // 1MB max
+            growth_factor: 2.0,
+            shrink_factor: 0.5,
+            last_resize: std::time::Instant::now(),
+            resize_cooldown: Duration::from_secs(5),
+            total_bytes: 0,
+            resize_count: 0,
+        }
+    }
+
+    fn adjust_for_read(&mut self, bytes_read: usize) {
+        self.total_bytes += bytes_read as u64;
+
+        // Only resize after cooldown period
+        if self.last_resize.elapsed() < self.resize_cooldown {
+            return;
+        }
+
+        // If we consistently fill the buffer, grow it
+        if bytes_read >= self.size * 9 / 10 && self.size < self.max_size {
+            self.size = (self.size as f32 * self.growth_factor).min(self.max_size as f32) as usize;
+            self.resize_count += 1;
+            self.last_resize = std::time::Instant::now();
+            tracing::debug!("Buffer grown to {} bytes", self.size);
+        }
+        // If we consistently under-utilize, shrink it
+        else if bytes_read < self.size / 4 && self.size > self.min_size {
+            self.size = (self.size as f32 * self.shrink_factor).max(self.min_size as f32) as usize;
+            self.resize_count += 1;
+            self.last_resize = std::time::Instant::now();
+            tracing::debug!("Buffer shrunk to {} bytes", self.size);
+        }
+    }
+
+    fn get_buffer(&self) -> Vec<u8> {
+        vec![0u8; self.size]
+    }
+}
+
 /// Status for IPC
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -996,6 +1240,7 @@ pub struct TunnelStatus {
     pub bridge_id: Option<String>,
     pub server_url: Option<String>,
     pub latency_ms: Option<u64>,
+    pub state_version: u64,
 }
 
 impl From<TunnelState> for TunnelStatus {
@@ -1008,6 +1253,7 @@ impl From<TunnelState> for TunnelStatus {
             bridge_id: state.bridge_id,
             server_url: state.server_url,
             latency_ms: state.latency_ms,
+            state_version: state.state_version,
         }
     }
 }
