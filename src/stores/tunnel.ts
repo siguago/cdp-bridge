@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { useTauri } from '@/composables/useTauri'
-import type { TunnelSession, StatusType } from '@/types'
+import type { StatusType } from '@/types'
 
 export const useTunnelStore = defineStore('tunnel', () => {
   const tauri = useTauri()
@@ -14,12 +14,12 @@ export const useTunnelStore = defineStore('tunnel', () => {
   const clientId = ref<string | null>(null)
   const serverUrl = ref<string>('')
   const latency = ref<number | null>(null)
-  const sessions = ref<TunnelSession[]>([])
   const loading = ref(false)
   const error = ref<string | null>(null)
 
   // 事件监听器清理函数
   const unlisteners: (() => void)[] = []
+  let initialized = false
 
   // 计算属性
   const status = computed<StatusType>(() => {
@@ -46,32 +46,13 @@ export const useTunnelStore = defineStore('tunnel', () => {
     }
   }
 
-  // 获取会话列表
-  async function fetchSessions() {
-    try {
-      sessions.value = await tauri.getTunnelSessions()
-    } catch (e) {
-      console.error('Failed to fetch sessions:', e)
-    }
-  }
-
   // 初始化事件监听
   async function initEventListeners() {
-    // 监听会话附加事件
-    const unlistenAttach = await tauri.onTunnelSessionAttached((session) => {
-      // 添加新会话（避免重复）
-      const exists = sessions.value.some((s) => s.id === session.id)
-      if (!exists) {
-        sessions.value = [...sessions.value, session]
-      }
-    })
-    unlisteners.push(unlistenAttach)
-
-    // 监听会话分离事件
-    const unlistenDetach = await tauri.onTunnelSessionDetached((session) => {
-      sessions.value = sessions.value.filter((s) => s.id !== session.id)
-    })
-    unlisteners.push(unlistenDetach)
+    // Prevent duplicate initialization
+    if (initialized) {
+      return
+    }
+    initialized = true
 
     // 监听重连中事件
     const unlistenReconnecting = await tauri.onTunnelReconnecting((data) => {
@@ -88,7 +69,6 @@ export const useTunnelStore = defineStore('tunnel', () => {
       reconnectAttempts.value = 0
       nextRetryMs.value = 0
       fetchStatus()
-      fetchSessions()
     })
     unlisteners.push(unlistenReconnected)
 
@@ -104,6 +84,20 @@ export const useTunnelStore = defineStore('tunnel', () => {
   function cleanup() {
     unlisteners.forEach((unlisten) => unlisten())
     unlisteners.length = 0
+    initialized = false
+  }
+
+  // 重置状态（用于应用重启后重新连接）
+  function reset() {
+    connected.value = false
+    reconnecting.value = false
+    reconnectAttempts.value = 0
+    nextRetryMs.value = 0
+    clientId.value = null
+    serverUrl.value = ''
+    latency.value = null
+    loading.value = false
+    error.value = null
   }
 
   // 连接隧道
@@ -114,7 +108,6 @@ export const useTunnelStore = defineStore('tunnel', () => {
       await tauri.connectTunnel(url, authKey)
       serverUrl.value = url
       await fetchStatus()
-      await fetchSessions()
     } catch (e) {
       error.value = String(e)
     } finally {
@@ -128,7 +121,6 @@ export const useTunnelStore = defineStore('tunnel', () => {
     error.value = null
     try {
       await tauri.disconnectTunnel()
-      sessions.value = []
       await fetchStatus()
     } catch (e) {
       error.value = String(e)
@@ -149,15 +141,14 @@ export const useTunnelStore = defineStore('tunnel', () => {
     clientId,
     serverUrl,
     latency,
-    sessions,
     loading,
     error,
     status,
     // 方法
     fetchStatus,
-    fetchSessions,
     connect,
     disconnect,
     cleanup,
+    reset,
   }
 })

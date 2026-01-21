@@ -2,6 +2,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useChromeStore } from '../stores/chrome'
+import { normalizePath } from '../composables/useTauri'
 import TabItem from '../components/instances/TabItem.vue'
 
 const route = useRoute()
@@ -23,7 +24,6 @@ const status = computed(() =>
 )
 
 const isRunning = computed(() => status.value?.running ?? false)
-const isActive = computed(() => chromeStore.activeInstanceId === instanceId.value)
 
 const targets = computed(() => status.value?.targets ?? [])
 
@@ -58,11 +58,6 @@ async function toggleInstance() {
   } finally {
     loading.value = false
   }
-}
-
-async function setActive() {
-  if (!instance.value) return
-  await chromeStore.setActiveInstance(instanceId.value)
 }
 
 async function toggleAutoStart() {
@@ -118,7 +113,6 @@ watch(instanceId, (newId) => {
               :class="isRunning ? 'status-dot-running' : 'status-dot-stopped'"
             />
             <span class="font-medium">{{ isRunning ? '运行中' : '已停止' }}</span>
-            <span v-if="isActive" class="badge badge-info">当前</span>
           </div>
 
           <div class="space-y-2 text-sm" style="color: var(--text-secondary)">
@@ -131,9 +125,9 @@ watch(instanceId, (newId) => {
               <span
                 class="truncate max-w-[180px]"
                 style="color: var(--text-primary)"
-                :title="instance.userDataDir"
+                :title="normalizePath(instance.userDataDir)"
               >
-                {{ instance.userDataDir }}
+                {{ normalizePath(instance.userDataDir) }}
               </span>
             </div>
             <div v-if="isRunning" class="flex justify-between">
@@ -155,19 +149,6 @@ watch(instanceId, (newId) => {
               class="switch"
               :data-checked="instance.autoStart"
               @click="toggleAutoStart"
-            >
-              <span class="switch-thumb" />
-            </button>
-          </div>
-
-          <!-- Set as Active -->
-          <div class="flex items-center justify-between">
-            <span class="text-sm">设为当前实例</span>
-            <button
-              class="switch"
-              :data-checked="isActive"
-              :disabled="isActive"
-              @click="setActive"
             >
               <span class="switch-thumb" />
             </button>

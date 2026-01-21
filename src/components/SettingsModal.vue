@@ -16,6 +16,10 @@ async function handleSave() {
   await configStore.save()
   emit('close')
 }
+
+async function toggleAppAutostart() {
+  await configStore.setAppAutostart(!configStore.appAutostart)
+}
 </script>
 
 <template>
@@ -42,6 +46,18 @@ async function handleSave() {
           <!-- Behavior Section -->
           <div class="section">
             <div class="card space-y-3">
+              <!-- App Autostart (System Boot) -->
+              <div class="flex items-center justify-between">
+                <span class="text-sm">开机自启动</span>
+                <button
+                  class="switch"
+                  :data-checked="configStore.appAutostart"
+                  @click="toggleAppAutostart"
+                >
+                  <span class="switch-thumb" />
+                </button>
+              </div>
+
               <!-- Auto Start Chrome -->
               <div class="flex items-center justify-between">
                 <span class="text-sm">启动时自动打开 Chrome</span>

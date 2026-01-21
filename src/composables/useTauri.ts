@@ -1,6 +1,35 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import type { ChromeStatus, TunnelStatus, TunnelSession, AppConfig, ChromeInstance, InstanceStatus } from '@/types'
+import type { TunnelStatus, AppConfig, ChromeInstance, InstanceStatus, ChromeStatus } from '@/types'
+
+/**
+ * Normalize path separators for consistent display
+ * Converts backslashes to forward slashes for cross-platform consistency
+ */
+export function normalizePath(path: string): string {
+  return path.replace(/\\/g, '/')
+}
+
+/**
+ * Format path for display - truncates long paths with ellipsis
+ */
+export function formatPathForDisplay(path: string, maxLength = 50): string {
+  const normalized = normalizePath(path)
+  if (normalized.length <= maxLength) {
+    return normalized
+  }
+  // Keep the last part of the path visible
+  const parts = normalized.split('/')
+  const filename = parts.pop() || ''
+  const dir = parts.join('/')
+
+  if (filename.length >= maxLength - 3) {
+    return '...' + filename.slice(-(maxLength - 3))
+  }
+
+  const remainingLength = maxLength - filename.length - 4 // 4 for ".../""
+  return '...' + dir.slice(-remainingLength) + '/' + filename
+}
 
 export function useTauri() {
   return {
@@ -19,24 +48,16 @@ export function useTauri() {
       invoke<void>('stop_chrome_instance', { instanceId }),
     getInstanceStatus: (instanceId: string) =>
       invoke<InstanceStatus>('get_instance_status', { instanceId }),
-    setActiveInstance: (instanceId: string) =>
-      invoke<boolean>('set_active_instance', { instanceId }),
     toggleAutoStart: (instanceId: string) =>
       invoke<boolean>('toggle_auto_start', { instanceId }),
     getAutoStartInstances: () =>
       invoke<ChromeInstance[]>('get_auto_start_instances'),
-
-    // 旧的兼容命令（操作活动实例）
-    startChrome: () => invoke<void>('start_chrome'),
-    stopChrome: () => invoke<void>('stop_chrome'),
-    getChromeStatus: () => invoke<ChromeStatus>('get_chrome_status'),
 
     // 隧道相关命令
     connectTunnel: (serverUrl: string, authKey: string) =>
       invoke<void>('connect_tunnel', { serverUrl, authKey }),
     disconnectTunnel: () => invoke<void>('disconnect_tunnel'),
     getTunnelStatus: () => invoke<TunnelStatus>('get_tunnel_status'),
-    getTunnelSessions: () => invoke<TunnelSession[]>('get_tunnel_sessions'),
     testTunnelConnection: (serverUrl: string, authKey: string) =>
       invoke<{ success: boolean; latency_ms?: number; error?: string }>('test_tunnel_connection', { serverUrl, authKey }),
 
@@ -47,18 +68,16 @@ export function useTauri() {
     // 工具命令
     getChromeProfilesBaseDir: () => invoke<string>('get_chrome_profiles_base_dir'),
 
+    // 开机自启动命令
+    getAppAutostart: () => invoke<boolean>('get_app_autostart'),
+    setAppAutostart: (enabled: boolean) => invoke<void>('set_app_autostart', { enabled }),
+
     // 事件监听
     onChromeStatusChange: (callback: (status: ChromeStatus) => void): Promise<UnlistenFn> =>
       listen<ChromeStatus>('chrome-status-changed', (event) => callback(event.payload)),
 
     onTunnelStatusChange: (callback: (status: TunnelStatus) => void): Promise<UnlistenFn> =>
       listen<TunnelStatus>('tunnel-status-changed', (event) => callback(event.payload)),
-
-    onTunnelSessionAttached: (callback: (session: TunnelSession) => void): Promise<UnlistenFn> =>
-      listen<TunnelSession>('tunnel-session-attached', (event) => callback(event.payload)),
-
-    onTunnelSessionDetached: (callback: (session: TunnelSession) => void): Promise<UnlistenFn> =>
-      listen<TunnelSession>('tunnel-session-detached', (event) => callback(event.payload)),
 
     // Tunnel reconnection events
     onTunnelReconnecting: (callback: (data: { attempts: number; nextRetryMs: number }) => void): Promise<UnlistenFn> =>

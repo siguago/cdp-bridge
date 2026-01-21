@@ -120,10 +120,22 @@ impl TunnelClient {
 
     /// Internal connection method
     async fn connect_internal(&self, params: ReconnectParams) -> Result<()> {
-        // Clean up state
+        // Clean up all previous state completely
         *self.sender.write() = None;
         self.chrome_registrations.write().clear();
         self.tcp_connections.write().clear();
+
+        // Reset state flags
+        {
+            let mut state = self.state.write();
+            state.connected = false;
+            state.reconnecting = false;
+            state.reconnect_attempts = 0;
+            state.next_retry_ms = 0;
+            state.bridge_id = None;
+            state.last_heartbeat = None;
+            state.latency_ms = None;
+        }
 
         tracing::info!("Connecting to tunnel server: {}", params.server_url);
 
@@ -967,17 +979,30 @@ impl TunnelClient {
 
     /// Disconnect from the tunnel server
     pub async fn disconnect(&self) -> Result<()> {
+        tracing::info!("Disconnecting tunnel client...");
+
+        // Set manually_disconnected flag FIRST to prevent reconnection attempts
         *self.manually_disconnected.write() = true;
 
+        // Send shutdown signal to stop the message loop
         let shutdown_tx = self.shutdown.write().take();
         if let Some(tx) = shutdown_tx {
+            tracing::debug!("Sending shutdown signal to message loop");
             let _ = tx.send(()).await;
         }
 
+        // Give the async task time to receive the shutdown signal and clean up
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Clear all resources
         *self.sender.write() = None;
         self.chrome_registrations.write().clear();
         self.tcp_connections.write().clear();
 
+        // Clear reconnect params to prevent any stale reconnection
+        *self.reconnect_params.write() = None;
+
+        // Reset all state
         {
             let mut state = self.state.write();
             state.connected = false;
@@ -985,8 +1010,12 @@ impl TunnelClient {
             state.reconnect_attempts = 0;
             state.next_retry_ms = 0;
             state.bridge_id = None;
+            state.server_url = None;
+            state.last_heartbeat = None;
+            state.latency_ms = None;
         }
 
+        tracing::info!("Tunnel client disconnected and cleaned up");
         Ok(())
     }
 

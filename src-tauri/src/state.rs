@@ -33,10 +33,6 @@ impl AppState {
             if let Err(e) = database.insert_instance(&default_instance) {
                 tracing::error!("Failed to create default instance: {}", e);
             }
-            // 设置默认活动实例
-            if let Err(e) = database.set_config_value("active_instance_id", &default_instance.id) {
-                tracing::error!("Failed to set default active instance: {}", e);
-            }
         }
 
         // 加载配置（主要用于服务器 URL、auth key 等非实例设置）
@@ -77,8 +73,6 @@ impl AppState {
             .ok().flatten()
             .map(|s| s == "true")
             .unwrap_or(false);
-        let active_instance_id = database.get_config_value("active_instance_id")
-            .ok().flatten();
 
         // 从数据库加载实例列表
         let chrome_instances = database.get_all_instances()
@@ -93,7 +87,6 @@ impl AppState {
             minimize_to_tray,
             start_minimized,
             chrome_instances,
-            active_instance_id,
         }
     }
 
@@ -107,11 +100,6 @@ impl AppState {
         db.set_config_value("auto_connect", &config.auto_connect.to_string())?;
         db.set_config_value("minimize_to_tray", &config.minimize_to_tray.to_string())?;
         db.set_config_value("start_minimized", &config.start_minimized.to_string())?;
-        if let Some(id) = &config.active_instance_id {
-            db.set_config_value("active_instance_id", id)?;
-        } else {
-            db.delete_config_value("active_instance_id")?;
-        }
         Ok(())
     }
 

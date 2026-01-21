@@ -20,7 +20,6 @@ export interface ChromeInstance {
   name: string
   port: number
   userDataDir: string
-  isDefault: boolean
   autoStart: boolean
   createdAt: number
   updatedAt: number
@@ -35,7 +34,6 @@ export interface InstanceStatus {
   running: boolean
   tabCount: number
   targets: ChromeTarget[]
-  isDefault: boolean
 }
 
 // 隧道相关类型
@@ -49,14 +47,6 @@ export interface TunnelStatus {
   serverUrl?: string
 }
 
-export interface TunnelSession {
-  id: string
-  targetId: string
-  targetTitle: string
-  targetUrl: string
-  attachedAt: number
-}
-
 // 配置相关类型
 export interface AppConfig {
   serverUrl: string
@@ -67,7 +57,6 @@ export interface AppConfig {
   minimizeToTray: boolean
   startMinimized: boolean
   chromeInstances: ChromeInstance[]
-  activeInstanceId: string | null
 }
 
 // 状态类型

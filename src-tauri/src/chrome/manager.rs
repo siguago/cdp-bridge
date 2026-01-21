@@ -9,6 +9,86 @@ use crate::error::{AppError, Result};
 
 use super::detect_chrome;
 
+/// Normalize path for Chrome command line arguments
+/// - Converts backslashes to forward slashes on Windows
+/// - Handles paths with spaces and special characters
+#[allow(dead_code)] // Used conditionally on Windows
+fn normalize_path_for_chrome(path: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        // Chrome on Windows accepts forward slashes, which avoids escaping issues
+        // and handles Unicode paths better
+        path.replace('\\', "/")
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.to_string()
+    }
+}
+
+/// Get the short path (8.3 format) on Windows for paths with special characters
+/// Falls back to original path if conversion fails
+#[cfg(target_os = "windows")]
+fn get_short_path_if_needed(path: &str) -> String {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    // Check if path contains non-ASCII characters
+    if path.is_ascii() {
+        return normalize_path_for_chrome(path);
+    }
+
+    // Try to get short path for non-ASCII paths
+    let wide_path: Vec<u16> = Path::new(path)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut short_path = vec![0u16; 260];
+    let len = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+            wide_path.as_ptr(),
+            short_path.as_mut_ptr(),
+            short_path.len() as u32,
+        )
+    };
+
+    if len > 0 && (len as usize) < short_path.len() {
+        short_path.truncate(len as usize);
+        let short_path_str = OsString::from_wide(&short_path)
+            .to_string_lossy()
+            .to_string();
+        tracing::debug!(
+            "Converted path '{}' to short path '{}'",
+            path,
+            short_path_str
+        );
+        normalize_path_for_chrome(&short_path_str)
+    } else {
+        // Fallback to normalized original path
+        tracing::debug!(
+            "Could not get short path for '{}', using normalized path",
+            path
+        );
+        normalize_path_for_chrome(path)
+    }
+}
+
+/// Get the user data dir argument for Chrome
+fn get_user_data_dir_arg(user_data_dir: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        get_short_path_if_needed(user_data_dir)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        user_data_dir.to_string()
+    }
+}
+
 /// 检查端口是否可用（未被占用）
 fn is_port_available(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
@@ -99,9 +179,16 @@ impl ChromeManager {
 
         let mut cmd = Command::new(&chrome_path);
 
+        // Normalize user data dir for Chrome (handles spaces, Unicode, backslashes)
+        let normalized_user_data_dir = get_user_data_dir_arg(&instance.user_data_dir);
+        tracing::debug!(
+            "Using normalized user data dir: {}",
+            normalized_user_data_dir
+        );
+
         // 通用参数
         cmd.arg(format!("--remote-debugging-port={}", instance.port))
-            .arg(format!("--user-data-dir={}", instance.user_data_dir))
+            .arg(format!("--user-data-dir={}", normalized_user_data_dir))
             .arg("--no-first-run")
             .arg("--no-default-browser-check");
 
@@ -161,9 +248,12 @@ impl ChromeManager {
 
                     let pid = child.id();
 
-                    // 优雅关闭
+                    // Graceful shutdown - platform-specific implementations
+                    // macOS/Linux: Send SIGTERM for graceful shutdown
+                    // Windows: Use TerminateProcess (via child.kill()) as Windows doesn't have SIGTERM
                     #[cfg(target_os = "macos")]
                     {
+                        // SIGTERM allows Chrome to save state and close gracefully
                         unsafe {
                             libc::kill(pid as i32, libc::SIGTERM);
                         }
@@ -171,12 +261,18 @@ impl ChromeManager {
 
                     #[cfg(target_os = "windows")]
                     {
+                        // Windows doesn't support Unix signals
+                        // child.kill() calls TerminateProcess which is immediate
+                        // Chrome will still attempt to save session data in most cases
                         let _ = child.kill();
                     }
 
-                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    #[cfg(target_os = "linux")]
                     {
-                        let _ = child.kill();
+                        // Use SIGTERM on Linux for graceful shutdown
+                        unsafe {
+                            libc::kill(pid as i32, libc::SIGTERM);
+                        }
                     }
 
                     // 等待进程退出
@@ -334,7 +430,6 @@ impl ChromeManager {
             running,
             tab_count: targets.len(),
             targets,
-            is_default: instance.is_default,
         }
     }
 
@@ -342,6 +437,67 @@ impl ChromeManager {
     pub fn get_running_instance_ids(&self) -> Vec<String> {
         let processes = self.processes.read();
         processes.keys().cloned().collect()
+    }
+
+    /// 检查并返回已崩溃的实例 ID 列表（仅检查 processes HashMap 中由本程序启动的实例）
+    /// 同时从 processes 中移除这些崩溃的实例
+    pub fn check_and_remove_crashed(&self) -> Vec<String> {
+        let mut crashed_ids = Vec::new();
+        let mut processes = self.processes.write();
+
+        // Collect crashed instance IDs
+        let ids_to_check: Vec<String> = processes.keys().cloned().collect();
+
+        for id in ids_to_check {
+            if let Some(running) = processes.get_mut(&id) {
+                let is_crashed = match &mut running.process {
+                    Some(child) => {
+                        // Process started by this app - check if it has exited
+                        match child.try_wait() {
+                            Ok(Some(_exit_status)) => {
+                                // Process has exited (crashed or closed)
+                                tracing::debug!(
+                                    "Chrome instance {} (port {}) has exited",
+                                    id,
+                                    running.port
+                                );
+                                true
+                            }
+                            Ok(None) => false, // Still running
+                            Err(_) => {
+                                // Error checking process - assume crashed
+                                true
+                            }
+                        }
+                    }
+                    None => {
+                        // External instance - check if port is still in use
+                        if is_port_available(running.port) {
+                            // Port is available, Chrome has exited
+                            tracing::debug!(
+                                "External Chrome instance {} (port {}) has exited",
+                                id,
+                                running.port
+                            );
+                            true
+                        } else {
+                            false // Still running
+                        }
+                    }
+                };
+
+                if is_crashed {
+                    crashed_ids.push(id.clone());
+                }
+            }
+        }
+
+        // Remove crashed instances from tracking
+        for id in &crashed_ids {
+            processes.remove(id);
+        }
+
+        crashed_ids
     }
 }
 
@@ -356,7 +512,6 @@ pub struct InstanceStatus {
     pub running: bool,
     pub tab_count: usize,
     pub targets: Vec<crate::cdp::ChromeTarget>,
-    pub is_default: bool,
 }
 
 /// 旧的 ChromeStatus 保持兼容

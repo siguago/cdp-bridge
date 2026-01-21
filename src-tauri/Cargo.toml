@@ -32,6 +32,7 @@ parking_lot = "0.12"
 hostname = "0.4"
 rusqlite = { version = "0.31", features = ["bundled"] }
 tauri-plugin-dialog = "2.6.0"
+tauri-plugin-autostart = "2"
 prost = "0.13"
 bytes = "1.5"
 hmac = "0.12"
@@ -39,11 +40,12 @@ sha2 = "0.10"
 rand = "0.8"
 hex = "0.4"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.52"
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 
 [profile.release]
 panic = "abort"

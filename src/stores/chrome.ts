@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { useTauri } from '@/composables/useTauri'
 import type { ChromeInstance, InstanceStatus, StatusType } from '@/types'
 
@@ -9,21 +10,11 @@ export const useChromeStore = defineStore('chrome', () => {
   // 实例列表和状态
   const instances = ref<ChromeInstance[]>([])
   const instanceStatuses = ref<Map<string, InstanceStatus>>(new Map())
-  const activeInstanceId = ref<string | null>(null)
   const loading = ref(false)
   const error = ref<string | null>(null)
 
-  // 计算属性：活动实例
-  const activeInstance = computed(() => {
-    if (!activeInstanceId.value) return null
-    return instances.value.find(i => i.id === activeInstanceId.value) || null
-  })
-
-  // 计算属性：活动实例状态
-  const activeStatus = computed(() => {
-    if (!activeInstanceId.value) return null
-    return instanceStatuses.value.get(activeInstanceId.value) || null
-  })
+  // Event listener cleanup
+  let statusChangeUnlisten: UnlistenFn | null = null
 
   // 计算属性：是否有任何实例在运行
   const anyRunning = computed(() => {
@@ -37,7 +28,6 @@ export const useChromeStore = defineStore('chrome', () => {
   function getInstanceStatusType(instanceId: string): StatusType {
     const status = instanceStatuses.value.get(instanceId)
     if (!status) return 'stopped'
-    if (error.value && activeInstanceId.value === instanceId) return 'error'
     return status.running ? 'running' : 'stopped'
   }
 
@@ -185,47 +175,27 @@ export const useChromeStore = defineStore('chrome', () => {
     }
   }
 
-  // 设置活动实例
-  async function setActiveInstance(instanceId: string) {
-    try {
-      const success = await tauri.setActiveInstance(instanceId)
-      if (success) {
-        activeInstanceId.value = instanceId
-      }
-      return success
-    } catch (e) {
-      error.value = String(e)
-      throw e
-    }
+  // 设置事件监听（用于监听 Chrome 状态变化，如崩溃后自动重启）
+  async function setupEventListeners() {
+    // Listen for chrome-status-changed event (emitted when instances crash/restart)
+    statusChangeUnlisten = await listen('chrome-status-changed', async () => {
+      // Refresh all statuses when Chrome status changes
+      await fetchAllStatuses()
+    })
   }
 
-  // 兼容旧API：启动活动实例
-  async function start() {
-    if (activeInstanceId.value) {
-      await startInstance(activeInstanceId.value)
+  // 清理事件监听
+  function cleanup() {
+    if (statusChangeUnlisten) {
+      statusChangeUnlisten()
+      statusChangeUnlisten = null
     }
-  }
-
-  // 兼容旧API：停止活动实例
-  async function stop() {
-    if (activeInstanceId.value) {
-      await stopInstance(activeInstanceId.value)
-    }
-  }
-
-  // 兼容旧API：重启活动实例
-  async function restart() {
-    await stop()
-    await start()
   }
 
   return {
     // 状态
     instances,
     instanceStatuses,
-    activeInstanceId,
-    activeInstance,
-    activeStatus,
     anyRunning,
     loading,
     error,
@@ -239,11 +209,9 @@ export const useChromeStore = defineStore('chrome', () => {
     updateInstance,
     startInstance,
     stopInstance,
-    setActiveInstance,
     toggleAutoStart,
-    // 兼容旧API
-    start,
-    stop,
-    restart,
+    // 事件监听
+    setupEventListeners,
+    cleanup,
   }
 })

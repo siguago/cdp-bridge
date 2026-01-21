@@ -4,6 +4,17 @@ use uuid::Uuid;
 
 use crate::error::Result;
 
+/// Normalize path separators for cross-platform compatibility
+/// Converts backslashes to forward slashes for consistent storage
+fn normalize_path_separators(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+/// Convert a PathBuf to a normalized string for storage
+fn path_to_normalized_string(path: PathBuf) -> String {
+    normalize_path_separators(&path.to_string_lossy())
+}
+
 /// Chrome 实例配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -16,8 +27,6 @@ pub struct ChromeInstance {
     pub port: u16,
     /// 用户数据目录
     pub user_data_dir: String,
-    /// 是否为默认实例
-    pub is_default: bool,
     /// 应用启动时自动开启
     pub auto_start: bool,
     /// 创建时间戳（Unix ms）
@@ -30,12 +39,14 @@ impl ChromeInstance {
     /// 创建新实例
     pub fn new(name: String, port: u16, user_data_dir: Option<String>, auto_start: bool) -> Self {
         let id = Uuid::new_v4().to_string();
-        let user_data_dir = user_data_dir.unwrap_or_else(|| {
-            // 生成随机目录名
-            let random_id = Uuid::new_v4().to_string()[..8].to_string();
-            let base_dir = chrome_instances_base_dir();
-            base_dir.join(&random_id).to_string_lossy().to_string()
-        });
+        let user_data_dir = user_data_dir
+            .map(|p| normalize_path_separators(&p))
+            .unwrap_or_else(|| {
+                // 生成随机目录名
+                let random_id = Uuid::new_v4().to_string()[..8].to_string();
+                let base_dir = chrome_instances_base_dir();
+                path_to_normalized_string(base_dir.join(&random_id))
+            });
         let now = current_timestamp();
 
         Self {
@@ -43,7 +54,6 @@ impl ChromeInstance {
             name,
             port,
             user_data_dir,
-            is_default: false,
             auto_start,
             created_at: now,
             updated_at: now,
@@ -60,8 +70,7 @@ impl ChromeInstance {
             id: "default".to_string(),
             name: "默认实例".to_string(),
             port: 9222,
-            user_data_dir: base_dir.join(&random_id).to_string_lossy().to_string(),
-            is_default: true,
+            user_data_dir: path_to_normalized_string(base_dir.join(&random_id)),
             auto_start: false,
             created_at: now,
             updated_at: now,
@@ -71,6 +80,11 @@ impl ChromeInstance {
     /// 获取用户数据目录的 PathBuf
     pub fn user_data_path(&self) -> PathBuf {
         PathBuf::from(&self.user_data_dir)
+    }
+
+    /// 获取规范化后的用户数据目录（用于显示）
+    pub fn normalized_user_data_dir(&self) -> String {
+        normalize_path_separators(&self.user_data_dir)
     }
 }
 
@@ -94,15 +108,12 @@ pub struct AppConfig {
     pub start_minimized: bool,
     /// Chrome 实例列表
     pub chrome_instances: Vec<ChromeInstance>,
-    /// 当前活动的实例 ID
-    pub active_instance_id: Option<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         // 创建一个默认实例
         let default_instance = ChromeInstance::default_instance();
-        let default_id = default_instance.id.clone();
 
         Self {
             server_url: String::new(),
@@ -113,7 +124,6 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             start_minimized: false,
             chrome_instances: vec![default_instance],
-            active_instance_id: Some(default_id),
         }
     }
 }
@@ -138,7 +148,6 @@ impl AppConfig {
             // 确保至少有一个实例
             if config.chrome_instances.is_empty() {
                 let default_instance = ChromeInstance::default_instance();
-                config.active_instance_id = Some(default_instance.id.clone());
                 config.chrome_instances.push(default_instance);
             }
 
@@ -158,13 +167,6 @@ impl AppConfig {
         Ok(())
     }
 
-    /// 获取活动实例
-    pub fn get_active_instance(&self) -> Option<&ChromeInstance> {
-        self.active_instance_id
-            .as_ref()
-            .and_then(|id| self.chrome_instances.iter().find(|i| &i.id == id))
-    }
-
     /// 根据 ID 获取实例
     pub fn get_instance(&self, id: &str) -> Option<&ChromeInstance> {
         self.chrome_instances.iter().find(|i| i.id == id)
@@ -178,19 +180,7 @@ impl AppConfig {
     /// 删除实例
     pub fn remove_instance(&mut self, id: &str) -> bool {
         if let Some(pos) = self.chrome_instances.iter().position(|i| i.id == id) {
-            // 不允许删除默认实例
-            if self.chrome_instances[pos].is_default {
-                return false;
-            }
             self.chrome_instances.remove(pos);
-
-            // 如果删除的是活动实例，切换到默认实例
-            if self.active_instance_id.as_deref() == Some(id) {
-                self.active_instance_id = self.chrome_instances
-                    .iter()
-                    .find(|i| i.is_default)
-                    .map(|i| i.id.clone());
-            }
             return true;
         }
         false
@@ -203,15 +193,6 @@ impl AppConfig {
             instance.port = port;
             instance.auto_start = auto_start;
             instance.updated_at = current_timestamp();
-            return true;
-        }
-        false
-    }
-
-    /// 设置活动实例
-    pub fn set_active_instance(&mut self, id: &str) -> bool {
-        if self.chrome_instances.iter().any(|i| i.id == id) {
-            self.active_instance_id = Some(id.to_string());
             return true;
         }
         false

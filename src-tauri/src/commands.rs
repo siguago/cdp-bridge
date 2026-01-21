@@ -1,6 +1,6 @@
 use tauri::{AppHandle, State};
 
-use crate::chrome::{ChromeStatus, InstanceStatus};
+use crate::chrome::InstanceStatus;
 use crate::config::{AppConfig, ChromeInstance};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
@@ -76,16 +76,6 @@ pub async fn delete_chrome_instance(
     };
 
     if removed {
-        // 检查是否删除的是活动实例
-        let config = state.config.read();
-        if config.active_instance_id.as_deref() == Some(&instance_id) {
-            drop(config);
-            // 切换到默认实例
-            let db = state.database.lock();
-            if let Ok(Some(default_inst)) = db.get_default_instance() {
-                let _ = db.set_config_value("active_instance_id", &default_inst.id);
-            }
-        }
         // 同步更新内存中的配置
         state.reload_config();
     }
@@ -194,93 +184,6 @@ pub async fn get_instance_status(
             "Instance not found: {}",
             instance_id
         ))),
-    }
-}
-
-/// 设置活动实例
-#[tauri::command]
-pub async fn set_active_instance(
-    state: State<'_, AppState>,
-    instance_id: String,
-) -> Result<bool> {
-    tracing::info!("Setting active instance: {}", instance_id);
-
-    // 验证实例存在
-    let exists = {
-        let db = state.database.lock();
-        db.get_instance(&instance_id)?.is_some()
-    };
-
-    if !exists {
-        return Ok(false);
-    }
-
-    {
-        let db = state.database.lock();
-        db.set_config_value("active_instance_id", &instance_id)?;
-    }
-
-    // 同步更新内存中的配置
-    state.reload_config();
-
-    Ok(true)
-}
-
-// ============================================================================
-// 旧的兼容命令（操作活动实例）
-// ============================================================================
-
-/// 启动活动实例的 Chrome
-#[tauri::command]
-pub async fn start_chrome(state: State<'_, AppState>) -> Result<()> {
-    tracing::info!("IPC: start_chrome (active instance)");
-
-    let instance = {
-        let config = state.config.read();
-        config.get_active_instance().cloned()
-    };
-
-    match instance {
-        Some(inst) => state.chrome_manager.start_instance(&inst).await,
-        None => Err(AppError::ChromeStartFailed("No active instance".to_string())),
-    }
-}
-
-/// 停止活动实例的 Chrome
-#[tauri::command]
-pub async fn stop_chrome(state: State<'_, AppState>) -> Result<()> {
-    tracing::info!("IPC: stop_chrome (active instance)");
-
-    let instance_id = {
-        let config = state.config.read();
-        config.active_instance_id.clone()
-    };
-
-    match instance_id {
-        Some(id) => state.chrome_manager.stop_instance(&id).await,
-        None => Ok(()),
-    }
-}
-
-/// 获取活动实例的 Chrome 状态
-#[tauri::command]
-pub async fn get_chrome_status(state: State<'_, AppState>) -> Result<ChromeStatus> {
-    let instance = {
-        let config = state.config.read();
-        config.get_active_instance().cloned()
-    };
-
-    match instance {
-        Some(inst) => {
-            let status = state.chrome_manager.get_instance_status(&inst).await;
-            Ok(ChromeStatus::from(status))
-        }
-        None => Ok(ChromeStatus {
-            running: false,
-            port: 9222,
-            tab_count: 0,
-            targets: vec![],
-        }),
     }
 }
 
@@ -440,4 +343,40 @@ pub fn get_chrome_profiles_base_dir() -> String {
     crate::config::chrome_instances_base_dir()
         .to_string_lossy()
         .to_string()
+}
+
+// ============================================================================
+// 开机自启动命令
+// ============================================================================
+
+/// 获取开机自启动状态
+#[tauri::command]
+pub async fn get_app_autostart(app_handle: AppHandle) -> Result<bool> {
+    use tauri_plugin_autostart::ManagerExt;
+
+    let autostart_manager = app_handle.autolaunch();
+    autostart_manager
+        .is_enabled()
+        .map_err(|e| AppError::ConfigError(format!("Failed to get autostart status: {}", e)))
+}
+
+/// 设置开机自启动
+#[tauri::command]
+pub async fn set_app_autostart(app_handle: AppHandle, enabled: bool) -> Result<()> {
+    use tauri_plugin_autostart::ManagerExt;
+
+    tracing::info!("Setting app autostart to: {}", enabled);
+
+    let autostart_manager = app_handle.autolaunch();
+    if enabled {
+        autostart_manager
+            .enable()
+            .map_err(|e| AppError::ConfigError(format!("Failed to enable autostart: {}", e)))?;
+    } else {
+        autostart_manager
+            .disable()
+            .map_err(|e| AppError::ConfigError(format!("Failed to disable autostart: {}", e)))?;
+    }
+
+    Ok(())
 }

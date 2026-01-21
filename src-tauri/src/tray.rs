@@ -8,11 +8,9 @@ use crate::state::AppState;
 
 pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> Result<(), Box<dyn std::error::Error>> {
     let toggle = MenuItem::with_id(app, "toggle", "显示/隐藏", true, None::<&str>)?;
-    let start_chrome = MenuItem::with_id(app, "start_chrome", "启动 Chrome", true, None::<&str>)?;
-    let stop_chrome = MenuItem::with_id(app, "stop_chrome", "停止 Chrome", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&toggle, &start_chrome, &stop_chrome, &quit])?;
+    let menu = Menu::with_items(app, &[&toggle, &quit])?;
 
     let _tray = TrayIconBuilder::new()
         .icon(app.default_window_icon().unwrap().clone())
@@ -28,40 +26,6 @@ pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> Result<(), Box<dyn std::er
                         let _ = window.set_focus();
                     }
                 }
-            }
-            "start_chrome" => {
-                let app_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = app_handle.state::<AppState>();
-                    // 获取活动实例并启动
-                    let instance = {
-                        let config = state.config.read();
-                        config.get_active_instance().cloned()
-                    };
-                    if let Some(inst) = instance {
-                        if let Err(e) = state.chrome_manager.start_instance(&inst).await {
-                            tracing::error!("Failed to start Chrome: {}", e);
-                        }
-                    } else {
-                        tracing::warn!("No active instance to start");
-                    }
-                });
-            }
-            "stop_chrome" => {
-                let app_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = app_handle.state::<AppState>();
-                    // 获取活动实例ID并停止
-                    let instance_id = {
-                        let config = state.config.read();
-                        config.active_instance_id.clone()
-                    };
-                    if let Some(id) = instance_id {
-                        if let Err(e) = state.chrome_manager.stop_instance(&id).await {
-                            tracing::error!("Failed to stop Chrome: {}", e);
-                        }
-                    }
-                });
             }
             "quit" => {
                 // Stop all Chrome instances before quitting

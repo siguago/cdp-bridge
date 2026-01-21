@@ -3,7 +3,6 @@ import { computed, inject } from 'vue'
 import { useRouter } from 'vue-router'
 import { useChromeStore } from '../stores/chrome'
 import { useTunnelStore } from '../stores/tunnel'
-import SessionList from '../components/SessionList.vue'
 
 const router = useRouter()
 const chromeStore = useChromeStore()
@@ -14,7 +13,7 @@ const openSettings = inject<() => void>('openSettings', () => {})
 const chromeStatus = computed(() => {
   if (chromeStore.error) return 'error'
   if (chromeStore.loading) return 'connecting'
-  if (chromeStore.activeStatus?.running) return 'running'
+  if (chromeStore.anyRunning) return 'running'
   return 'stopped'
 })
 
@@ -25,23 +24,14 @@ const serverStatus = computed(() => {
   return 'disconnected'
 })
 
-const controlSessions = computed(() => tunnelStore.sessions || [])
-
-async function toggleChrome() {
-  if (chromeStore.activeStatus?.running) {
-    await chromeStore.stop()
-  } else {
-    await chromeStore.start()
+// Count running instances
+const runningInstanceCount = computed(() => {
+  let count = 0
+  for (const status of chromeStore.instanceStatuses.values()) {
+    if (status.running) count++
   }
-}
-
-async function toggleServer() {
-  if (tunnelStore.connected) {
-    await tunnelStore.disconnect()
-  } else {
-    router.push('/server')
-  }
-}
+  return count
+})
 
 function goToInstances() {
   router.push('/instances')
@@ -84,7 +74,7 @@ function goToServer() {
             </div>
             <div class="text-xs" style="color: var(--text-secondary)">
               <template v-if="chromeStatus === 'running'">
-                {{ chromeStore.activeInstance?.name || '运行中' }}
+                {{ runningInstanceCount }} 个实例运行中
               </template>
               <template v-else-if="chromeStatus === 'connecting'">
                 连接中...
@@ -130,64 +120,6 @@ function goToServer() {
         </div>
       </section>
 
-      <!-- Quick Actions -->
-      <section class="section">
-        <h3 class="section-title">快捷操作</h3>
-        <div class="grid grid-cols-2 gap-3">
-          <button
-            class="btn"
-            :class="chromeStatus === 'running' ? 'btn-secondary' : 'btn-primary'"
-            :disabled="chromeStore.loading"
-            @click="toggleChrome"
-          >
-            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <template v-if="chromeStatus === 'running'">
-                <rect x="6" y="4" width="4" height="16" />
-                <rect x="14" y="4" width="4" height="16" />
-              </template>
-              <template v-else>
-                <polygon points="5 3 19 12 5 21 5 3" />
-              </template>
-            </svg>
-            {{ chromeStatus === 'running' ? '停止' : '启动' }}
-          </button>
-
-          <button
-            class="btn"
-            :class="serverStatus === 'connected' ? 'btn-secondary' : 'btn-primary'"
-            :disabled="tunnelStore.loading"
-            @click="toggleServer"
-          >
-            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <template v-if="serverStatus === 'connected'">
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
-              </template>
-              <template v-else>
-                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-              </template>
-            </svg>
-            {{ serverStatus === 'connected' ? '断开' : '连接' }}
-          </button>
-        </div>
-      </section>
-
-      <!-- Control Sessions -->
-      <section class="section">
-        <h3 class="section-title">控制会话 ({{ controlSessions.length }})</h3>
-        <div v-if="controlSessions.length > 0" class="space-y-2">
-          <SessionList />
-        </div>
-        <div v-else class="empty-state" style="padding: 2rem 0;">
-          <svg class="w-10 h-10 mb-2 opacity-30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-            <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
-            <line x1="8" y1="21" x2="16" y2="21" />
-            <line x1="12" y1="17" x2="12" y2="21" />
-          </svg>
-          <span class="text-sm" style="color: var(--text-muted)">暂无控制会话</span>
-        </div>
-      </section>
     </main>
   </div>
 </template>

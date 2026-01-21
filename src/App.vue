@@ -20,14 +20,12 @@ onMounted(async () => {
   // Load config
   await configStore.load()
 
-  // Set active instance ID
-  if (configStore.config.activeInstanceId) {
-    chromeStore.activeInstanceId = configStore.config.activeInstanceId
-  }
-
   // Initialize status
   await chromeStore.refresh()
   await tunnelStore.fetchStatus()
+
+  // Setup event listeners for Chrome status changes (e.g., crash/restart)
+  await chromeStore.setupEventListeners()
 
   // Poll status every 3 seconds
   statusInterval = window.setInterval(async () => {
@@ -40,6 +38,9 @@ onUnmounted(() => {
   if (statusInterval) {
     clearInterval(statusInterval)
   }
+  // Clean up event listeners
+  tunnelStore.cleanup()
+  chromeStore.cleanup()
 })
 
 // Expose settings modal control for pages

@@ -63,7 +63,7 @@ impl Database {
     /// 获取所有 Chrome 实例
     pub fn get_all_instances(&self) -> Result<Vec<ChromeInstance>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, port, user_data_dir, is_default, auto_start, created_at, updated_at
+            "SELECT id, name, port, user_data_dir, auto_start, created_at, updated_at
              FROM chrome_instances ORDER BY created_at ASC"
         ).map_err(|e| AppError::ConfigError(format!("Failed to prepare statement: {}", e)))?;
 
@@ -73,10 +73,9 @@ impl Database {
                 name: row.get(1)?,
                 port: row.get::<_, i64>(2)? as u16,
                 user_data_dir: row.get(3)?,
-                is_default: row.get::<_, i64>(4)? != 0,
-                auto_start: row.get::<_, i64>(5)? != 0,
-                created_at: row.get::<_, i64>(6)? as u64,
-                updated_at: row.get::<_, i64>(7)? as u64,
+                auto_start: row.get::<_, i64>(4)? != 0,
+                created_at: row.get::<_, i64>(5)? as u64,
+                updated_at: row.get::<_, i64>(6)? as u64,
             })
         }).map_err(|e| AppError::ConfigError(format!("Failed to query instances: {}", e)))?;
 
@@ -91,7 +90,7 @@ impl Database {
     /// 根据 ID 获取实例
     pub fn get_instance(&self, id: &str) -> Result<Option<ChromeInstance>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, port, user_data_dir, is_default, auto_start, created_at, updated_at
+            "SELECT id, name, port, user_data_dir, auto_start, created_at, updated_at
              FROM chrome_instances WHERE id = ?"
         ).map_err(|e| AppError::ConfigError(format!("Failed to prepare statement: {}", e)))?;
 
@@ -104,10 +103,9 @@ impl Database {
                 name: row.get(1).map_err(|e| AppError::ConfigError(format!("Failed to get name: {}", e)))?,
                 port: row.get::<_, i64>(2).map_err(|e| AppError::ConfigError(format!("Failed to get port: {}", e)))? as u16,
                 user_data_dir: row.get(3).map_err(|e| AppError::ConfigError(format!("Failed to get user_data_dir: {}", e)))?,
-                is_default: row.get::<_, i64>(4).map_err(|e| AppError::ConfigError(format!("Failed to get is_default: {}", e)))? != 0,
-                auto_start: row.get::<_, i64>(5).map_err(|e| AppError::ConfigError(format!("Failed to get auto_start: {}", e)))? != 0,
-                created_at: row.get::<_, i64>(6).map_err(|e| AppError::ConfigError(format!("Failed to get created_at: {}", e)))? as u64,
-                updated_at: row.get::<_, i64>(7).map_err(|e| AppError::ConfigError(format!("Failed to get updated_at: {}", e)))? as u64,
+                auto_start: row.get::<_, i64>(4).map_err(|e| AppError::ConfigError(format!("Failed to get auto_start: {}", e)))? != 0,
+                created_at: row.get::<_, i64>(5).map_err(|e| AppError::ConfigError(format!("Failed to get created_at: {}", e)))? as u64,
+                updated_at: row.get::<_, i64>(6).map_err(|e| AppError::ConfigError(format!("Failed to get updated_at: {}", e)))? as u64,
             }))
         } else {
             Ok(None)
@@ -118,13 +116,12 @@ impl Database {
     pub fn insert_instance(&self, instance: &ChromeInstance) -> Result<()> {
         self.conn.execute(
             "INSERT INTO chrome_instances (id, name, port, user_data_dir, is_default, auto_start, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
             params![
                 instance.id,
                 instance.name,
                 instance.port as i64,
                 instance.user_data_dir,
-                if instance.is_default { 1i64 } else { 0i64 },
                 if instance.auto_start { 1i64 } else { 0i64 },
                 instance.created_at as i64,
                 instance.updated_at as i64,
@@ -147,13 +144,6 @@ impl Database {
 
     /// 删除实例
     pub fn delete_instance(&self, id: &str) -> Result<bool> {
-        // 先检查是否为默认实例
-        if let Some(instance) = self.get_instance(id)? {
-            if instance.is_default {
-                return Ok(false); // 不允许删除默认实例
-            }
-        }
-
         let rows_affected = self.conn.execute(
             "DELETE FROM chrome_instances WHERE id = ?",
             params![id],
@@ -176,7 +166,7 @@ impl Database {
     /// 获取所有自动启动的实例
     pub fn get_auto_start_instances(&self) -> Result<Vec<ChromeInstance>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, port, user_data_dir, is_default, auto_start, created_at, updated_at
+            "SELECT id, name, port, user_data_dir, auto_start, created_at, updated_at
              FROM chrome_instances WHERE auto_start = 1 ORDER BY created_at ASC"
         ).map_err(|e| AppError::ConfigError(format!("Failed to prepare statement: {}", e)))?;
 
@@ -186,10 +176,9 @@ impl Database {
                 name: row.get(1)?,
                 port: row.get::<_, i64>(2)? as u16,
                 user_data_dir: row.get(3)?,
-                is_default: row.get::<_, i64>(4)? != 0,
-                auto_start: row.get::<_, i64>(5)? != 0,
-                created_at: row.get::<_, i64>(6)? as u64,
-                updated_at: row.get::<_, i64>(7)? as u64,
+                auto_start: row.get::<_, i64>(4)? != 0,
+                created_at: row.get::<_, i64>(5)? as u64,
+                updated_at: row.get::<_, i64>(6)? as u64,
             })
         }).map_err(|e| AppError::ConfigError(format!("Failed to query instances: {}", e)))?;
 
@@ -210,32 +199,6 @@ impl Database {
         ).map_err(|e| AppError::ConfigError(format!("Failed to count instances: {}", e)))?;
 
         Ok(count > 0)
-    }
-
-    /// 获取默认实例
-    pub fn get_default_instance(&self) -> Result<Option<ChromeInstance>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, port, user_data_dir, is_default, auto_start, created_at, updated_at
-             FROM chrome_instances WHERE is_default = 1 LIMIT 1"
-        ).map_err(|e| AppError::ConfigError(format!("Failed to prepare statement: {}", e)))?;
-
-        let mut rows = stmt.query([])
-            .map_err(|e| AppError::ConfigError(format!("Failed to query default instance: {}", e)))?;
-
-        if let Some(row) = rows.next().map_err(|e| AppError::ConfigError(format!("Failed to fetch row: {}", e)))? {
-            Ok(Some(ChromeInstance {
-                id: row.get(0).map_err(|e| AppError::ConfigError(format!("Failed to get id: {}", e)))?,
-                name: row.get(1).map_err(|e| AppError::ConfigError(format!("Failed to get name: {}", e)))?,
-                port: row.get::<_, i64>(2).map_err(|e| AppError::ConfigError(format!("Failed to get port: {}", e)))? as u16,
-                user_data_dir: row.get(3).map_err(|e| AppError::ConfigError(format!("Failed to get user_data_dir: {}", e)))?,
-                is_default: row.get::<_, i64>(4).map_err(|e| AppError::ConfigError(format!("Failed to get is_default: {}", e)))? != 0,
-                auto_start: row.get::<_, i64>(5).map_err(|e| AppError::ConfigError(format!("Failed to get auto_start: {}", e)))? != 0,
-                created_at: row.get::<_, i64>(6).map_err(|e| AppError::ConfigError(format!("Failed to get created_at: {}", e)))? as u64,
-                updated_at: row.get::<_, i64>(7).map_err(|e| AppError::ConfigError(format!("Failed to get updated_at: {}", e)))? as u64,
-            }))
-        } else {
-            Ok(None)
-        }
     }
 
     // =========================================================================
@@ -333,7 +296,6 @@ impl Database {
                 name: old_instance.name,
                 port: old_instance.port,
                 user_data_dir: old_instance.user_data_dir,
-                is_default: old_instance.is_default,
                 auto_start: false, // 默认不自动启动
                 created_at: old_instance.created_at,
                 updated_at: old_instance.created_at,

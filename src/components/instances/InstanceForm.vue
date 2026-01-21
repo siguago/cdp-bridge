@@ -2,7 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useChromeStore } from '../../stores/chrome'
-import { useTauri } from '../../composables/useTauri'
+import { useTauri, normalizePath } from '../../composables/useTauri'
 
 const props = defineProps<{
   instanceId: string | null
@@ -182,7 +182,7 @@ async function handleSave() {
               </button>
             </div>
             <p class="text-xs mt-1" style="color: var(--text-muted)">
-              {{ baseDir ? `留空则自动创建于: ${baseDir}` : '指定 Chrome 用户数据目录，留空则自动生成' }}
+              {{ baseDir ? `留空则自动创建于: ${normalizePath(baseDir)}` : '指定 Chrome 用户数据目录，留空则自动生成' }}
             </p>
           </div>
 
@@ -194,9 +194,9 @@ async function handleSave() {
             <div
               class="input text-sm truncate"
               style="background: var(--bg-elevated); cursor: default;"
-              :title="instance.userDataDir"
+              :title="normalizePath(instance.userDataDir)"
             >
-              {{ instance.userDataDir }}
+              {{ normalizePath(instance.userDataDir) }}
             </div>
             <p class="text-xs mt-1" style="color: var(--text-muted)">
               数据目录创建后不可修改

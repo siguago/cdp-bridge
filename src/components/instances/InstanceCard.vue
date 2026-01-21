@@ -21,7 +21,6 @@ const status = computed(() =>
 )
 
 const isRunning = computed(() => status.value?.running ?? false)
-const isActive = computed(() => chromeStore.activeInstanceId === props.instance.id)
 const tabCount = computed(() => status.value?.tabCount ?? 0)
 
 async function toggleInstance(e: Event) {
@@ -71,8 +70,6 @@ function handleEdit(e: Event) {
     <div class="flex-1 min-w-0">
       <div class="flex items-center gap-2">
         <span class="font-medium truncate">{{ instance.name }}</span>
-        <span v-if="isActive" class="badge badge-info">当前</span>
-        <span v-if="instance.isDefault" class="badge badge-muted">默认</span>
         <span v-if="instance.autoStart" class="badge badge-muted">自启</span>
       </div>
       <div class="text-xs mt-0.5" style="color: var(--text-muted)">
