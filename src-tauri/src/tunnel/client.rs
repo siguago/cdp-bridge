@@ -18,10 +18,29 @@ use super::protocol::{Browser, BrowserEventType, CdpDirection, Page, SessionInfo
 #[derive(Debug, Clone, Default)]
 pub struct TunnelState {
     pub connected: bool,
+    pub reconnecting: bool,
+    pub reconnect_attempts: u32,
+    pub next_retry_ms: u64,
     pub bridge_id: Option<String>,
     pub server_url: Option<String>,
     pub last_heartbeat: Option<u64>,
     pub latency_ms: Option<u64>,
+}
+
+/// Parameters for reconnection
+#[derive(Clone)]
+struct ReconnectParams {
+    server_url: String,
+    auth_key: String,
+    bridge_name: String,
+    chrome_port: u16,
+    app_handle: Option<AppHandle>,
+    chrome_manager: Option<Arc<ChromeManager>>,
+    config: Option<Arc<RwLock<AppConfig>>>,
+    // Shared references from TunnelClient for updating channels
+    sender: Arc<RwLock<Option<mpsc::Sender<TunnelMessage>>>>,
+    shutdown: Arc<RwLock<Option<mpsc::Sender<()>>>>,
+    sessions: Arc<RwLock<HashMap<String, (Arc<CDPClient>, SessionInfo)>>>,
 }
 
 pub struct TunnelClient {
@@ -29,6 +48,10 @@ pub struct TunnelClient {
     sender: Arc<RwLock<Option<mpsc::Sender<TunnelMessage>>>>,
     sessions: Arc<RwLock<HashMap<String, (Arc<CDPClient>, SessionInfo)>>>,
     shutdown: Arc<RwLock<Option<mpsc::Sender<()>>>>,
+    /// Flag to indicate manual disconnect (should not trigger reconnect)
+    manually_disconnected: Arc<RwLock<bool>>,
+    /// Sender to stop the reconnect loop
+    reconnect_cancel: Arc<RwLock<Option<mpsc::Sender<()>>>>,
 }
 
 impl TunnelClient {
@@ -38,6 +61,8 @@ impl TunnelClient {
             sender: Arc::new(RwLock::new(None)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             shutdown: Arc::new(RwLock::new(None)),
+            manually_disconnected: Arc::new(RwLock::new(false)),
+            reconnect_cancel: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -52,19 +77,53 @@ impl TunnelClient {
         chrome_manager: Option<Arc<ChromeManager>>,
         config: Option<Arc<RwLock<AppConfig>>>,
     ) -> Result<()> {
-        // Disconnect existing connection first
-        self.disconnect().await?;
+        // Reset manually_disconnected flag for new connection
+        *self.manually_disconnected.write() = false;
 
-        tracing::info!("Connecting to tunnel server: {}", server_url);
+        // Cancel any existing reconnect loop
+        let reconnect_cancel = self.reconnect_cancel.write().take();
+        if let Some(tx) = reconnect_cancel {
+            let _ = tx.send(()).await;
+        }
 
-        let (ws_stream, _) = connect_async(server_url)
+        // Store reconnect params for later use
+        let reconnect_params = ReconnectParams {
+            server_url: server_url.to_string(),
+            auth_key: auth_key.to_string(),
+            bridge_name: bridge_name.to_string(),
+            chrome_port,
+            app_handle: app_handle.clone(),
+            chrome_manager: chrome_manager.clone(),
+            config: config.clone(),
+            sender: self.sender.clone(),
+            shutdown: self.shutdown.clone(),
+            sessions: self.sessions.clone(),
+        };
+
+        // Perform the actual connection
+        self.connect_internal(reconnect_params).await
+    }
+
+    /// Internal connection method (used by both initial connect and reconnect)
+    async fn connect_internal(&self, params: ReconnectParams) -> Result<()> {
+        // Disconnect existing connection first (but don't set manually_disconnected)
+        let shutdown_tx = self.shutdown.write().take();
+        if let Some(tx) = shutdown_tx {
+            let _ = tx.send(()).await;
+        }
+        *self.sender.write() = None;
+        self.sessions.write().clear();
+
+        tracing::info!("Connecting to tunnel server: {}", params.server_url);
+
+        let (ws_stream, _) = connect_async(&params.server_url)
             .await
             .map_err(|e| AppError::TunnelConnectionFailed(e.to_string()))?;
 
         let (mut write, mut read) = ws_stream.split();
 
         // Send authentication
-        let auth_msg = TunnelMessage::auth(auth_key, bridge_name);
+        let auth_msg = TunnelMessage::auth(&params.auth_key, &params.bridge_name);
         let auth_json = serde_json::to_string(&auth_msg)?;
         write
             .send(Message::Text(auth_json))
@@ -89,9 +148,12 @@ impl TunnelClient {
             TunnelMessage::AuthResult { success: true, bridge_id, .. } => {
                 let mut state = self.state.write();
                 state.connected = true;
-                state.bridge_id = bridge_id;
-                state.server_url = Some(server_url.to_string());
-                tracing::info!("Authenticated successfully, bridge_id: {:?}", state.bridge_id);
+                state.reconnecting = false;
+                state.reconnect_attempts = 0;
+                state.next_retry_ms = 0;
+                state.bridge_id = bridge_id.clone();
+                state.server_url = Some(params.server_url.clone());
+                tracing::info!("Authenticated successfully, bridge_id: {:?}", bridge_id);
             }
             TunnelMessage::AuthResult { success: false, error, .. } => {
                 return Err(AppError::TunnelAuthFailed(
@@ -112,14 +174,20 @@ impl TunnelClient {
 
         let state = self.state.clone();
         let sessions = self.sessions.clone();
-        let app_handle_clone = app_handle.clone();
+        let manually_disconnected = self.manually_disconnected.clone();
+        let reconnect_cancel = self.reconnect_cancel.clone();
+        let chrome_port = params.chrome_port;
+        let app_handle_clone = params.app_handle.clone();
 
         // Clone for spawned task
-        let chrome_manager_clone = chrome_manager.clone();
-        let config_clone = config.clone();
+        let chrome_manager_clone = params.chrome_manager.clone();
+        let config_clone = params.config.clone();
+
+        // Clone params for reconnection
+        let reconnect_params = params.clone();
 
         // 认证成功后立即发送浏览器列表
-        if let Some(browsers) = Self::collect_browsers(&chrome_manager, &config).await {
+        if let Some(browsers) = Self::collect_browsers(&params.chrome_manager, &params.config).await {
             let register_msg = TunnelMessage::register_browsers(browsers);
             let json = serde_json::to_string(&register_msg).unwrap();
             write.send(Message::Text(json)).await
@@ -127,9 +195,15 @@ impl TunnelClient {
             tracing::info!("Sent initial browser registration");
         }
 
+        // Emit connected event if reconnecting
+        if let Some(ref handle) = params.app_handle {
+            let _ = handle.emit("tunnel-reconnected", serde_json::json!({}));
+        }
+
         // Spawn message handling task
         tokio::spawn(async move {
             let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
+            let mut disconnect_reason: Option<String> = None;
 
             loop {
                 tokio::select! {
@@ -144,6 +218,7 @@ impl TunnelClient {
                         let msg = TunnelMessage::heartbeat();
                         let json = serde_json::to_string(&msg).unwrap();
                         if write.send(Message::Text(json)).await.is_err() {
+                            disconnect_reason = Some("Failed to send heartbeat".to_string());
                             break;
                         }
                     }
@@ -152,6 +227,7 @@ impl TunnelClient {
                     Some(msg) = rx.recv() => {
                         let json = serde_json::to_string(&msg).unwrap();
                         if write.send(Message::Text(json)).await.is_err() {
+                            disconnect_reason = Some("Failed to send message".to_string());
                             break;
                         }
                     }
@@ -171,10 +247,12 @@ impl TunnelClient {
                             }
                             Ok(Message::Close(_)) => {
                                 tracing::info!("Server closed connection");
+                                disconnect_reason = Some("Server closed connection".to_string());
                                 break;
                             }
                             Err(e) => {
                                 tracing::error!("WebSocket error: {}", e);
+                                disconnect_reason = Some(e.to_string());
                                 break;
                             }
                             _ => {}
@@ -184,17 +262,328 @@ impl TunnelClient {
             }
 
             // Update state on disconnect
-            let mut state = state.write();
-            state.connected = false;
-            state.bridge_id = None;
+            {
+                let mut state = state.write();
+                state.connected = false;
+                state.bridge_id = None;
+            }
             tracing::info!("Tunnel disconnected");
+
+            // Check if we should reconnect
+            let should_reconnect = !*manually_disconnected.read();
+            if should_reconnect {
+                // Emit connection lost event
+                if let Some(ref handle) = app_handle_clone {
+                    let _ = handle.emit("tunnel-connection-lost", serde_json::json!({
+                        "error": disconnect_reason.unwrap_or_else(|| "Unknown".to_string())
+                    }));
+                }
+
+                // Start reconnection loop
+                Self::start_reconnect_loop(
+                    state,
+                    manually_disconnected,
+                    reconnect_cancel,
+                    reconnect_params,
+                ).await;
+            }
         });
 
         Ok(())
     }
 
+    /// Start the reconnection loop with exponential backoff
+    async fn start_reconnect_loop(
+        state: Arc<RwLock<TunnelState>>,
+        manually_disconnected: Arc<RwLock<bool>>,
+        reconnect_cancel: Arc<RwLock<Option<mpsc::Sender<()>>>>,
+        params: ReconnectParams,
+    ) {
+        // Create cancel channel for this reconnect loop
+        let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
+        *reconnect_cancel.write() = Some(cancel_tx);
+
+        // Update state to reconnecting
+        {
+            let mut s = state.write();
+            s.reconnecting = true;
+            s.reconnect_attempts = 0;
+        }
+
+        let mut delay_ms: u64 = 1000; // Start with 1 second
+        const MAX_DELAY_MS: u64 = 30000; // Max 30 seconds
+
+        loop {
+            // Check if manually disconnected
+            if *manually_disconnected.read() {
+                tracing::info!("Manual disconnect detected, stopping reconnect loop");
+                break;
+            }
+
+            // Update state
+            {
+                let mut s = state.write();
+                s.reconnect_attempts += 1;
+                s.next_retry_ms = delay_ms;
+            }
+
+            let attempts = state.read().reconnect_attempts;
+            tracing::info!("Reconnection attempt {} in {}ms", attempts, delay_ms);
+
+            // Emit reconnecting event
+            if let Some(ref handle) = params.app_handle {
+                let _ = handle.emit("tunnel-reconnecting", serde_json::json!({
+                    "attempts": attempts,
+                    "nextRetryMs": delay_ms
+                }));
+            }
+
+            // Wait before reconnect (with cancel check)
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                _ = cancel_rx.recv() => {
+                    tracing::info!("Reconnect loop cancelled");
+                    break;
+                }
+            }
+
+            // Check again after sleep
+            if *manually_disconnected.read() {
+                break;
+            }
+
+            // Attempt to reconnect
+            let result = Self::try_reconnect(&params).await;
+
+            match result {
+                Ok((ws_stream, bridge_id)) => {
+                    tracing::info!("Reconnected successfully!");
+
+                    // Update state
+                    {
+                        let mut s = state.write();
+                        s.connected = true;
+                        s.reconnecting = false;
+                        s.reconnect_attempts = 0;
+                        s.next_retry_ms = 0;
+                        s.bridge_id = bridge_id;
+                        s.server_url = Some(params.server_url.clone());
+                    }
+
+                    // Start message loop for the new connection
+                    Box::pin(Self::run_message_loop(
+                        ws_stream,
+                        state.clone(),
+                        manually_disconnected.clone(),
+                        reconnect_cancel.clone(),
+                        params.clone(),
+                    )).await;
+
+                    // After message loop exits, it will start another reconnect if needed
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!("Reconnection failed: {}", e);
+                    // Exponential backoff
+                    delay_ms = (delay_ms * 2).min(MAX_DELAY_MS);
+                }
+            }
+        }
+
+        // Clear reconnecting state if we're exiting
+        if *manually_disconnected.read() {
+            let mut s = state.write();
+            s.reconnecting = false;
+            s.reconnect_attempts = 0;
+            s.next_retry_ms = 0;
+        }
+    }
+
+    /// Try to establish a connection (for reconnection)
+    async fn try_reconnect(
+        params: &ReconnectParams,
+    ) -> Result<(
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        Option<String>,
+    )> {
+        let (ws_stream, _) = connect_async(&params.server_url)
+            .await
+            .map_err(|e| AppError::TunnelConnectionFailed(e.to_string()))?;
+
+        let (mut write, mut read) = ws_stream.split();
+
+        // Send authentication
+        let auth_msg = TunnelMessage::auth(&params.auth_key, &params.bridge_name);
+        let auth_json = serde_json::to_string(&auth_msg)?;
+        write
+            .send(Message::Text(auth_json))
+            .await
+            .map_err(|e| AppError::TunnelConnectionFailed(e.to_string()))?;
+
+        // Wait for auth response
+        let auth_response = tokio::time::timeout(Duration::from_secs(10), read.next())
+            .await
+            .map_err(|_| AppError::TunnelAuthFailed("Authentication timeout".to_string()))?
+            .ok_or_else(|| AppError::TunnelAuthFailed("Connection closed".to_string()))?
+            .map_err(|e| AppError::TunnelAuthFailed(e.to_string()))?;
+
+        let auth_result = match auth_response {
+            Message::Text(text) => serde_json::from_str::<TunnelMessage>(&text)?,
+            _ => return Err(AppError::TunnelAuthFailed("Invalid response".to_string())),
+        };
+
+        match auth_result {
+            TunnelMessage::AuthResult { success: true, bridge_id, .. } => {
+                // Reunite the split stream
+                let ws_stream = write.reunite(read).map_err(|_| {
+                    AppError::TunnelConnectionFailed("Failed to reunite stream".to_string())
+                })?;
+                Ok((ws_stream, bridge_id))
+            }
+            TunnelMessage::AuthResult { success: false, error, .. } => {
+                Err(AppError::TunnelAuthFailed(error.unwrap_or_else(|| "Unknown error".to_string())))
+            }
+            _ => Err(AppError::TunnelAuthFailed("Unexpected response".to_string())),
+        }
+    }
+
+    /// Run the message loop for an established connection
+    async fn run_message_loop(
+        ws_stream: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        state: Arc<RwLock<TunnelState>>,
+        manually_disconnected: Arc<RwLock<bool>>,
+        reconnect_cancel: Arc<RwLock<Option<mpsc::Sender<()>>>>,
+        params: ReconnectParams,
+    ) {
+        let (mut write, mut read) = ws_stream.split();
+
+        // Create message channels and store them in shared state
+        let (tx, mut rx) = mpsc::channel::<TunnelMessage>(100);
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+
+        // Update shared references so disconnect() can work
+        *params.sender.write() = Some(tx.clone());
+        *params.shutdown.write() = Some(shutdown_tx);
+        // Clear old sessions and use the shared sessions map
+        params.sessions.write().clear();
+
+        let sessions = params.sessions.clone();
+        let chrome_port = params.chrome_port;
+        let app_handle_clone = params.app_handle.clone();
+        let chrome_manager_clone = params.chrome_manager.clone();
+        let config_clone = params.config.clone();
+
+        // Send browser list after reconnection
+        if let Some(browsers) = Self::collect_browsers(&params.chrome_manager, &params.config).await {
+            let register_msg = TunnelMessage::register_browsers(browsers);
+            let json = serde_json::to_string(&register_msg).unwrap();
+            let _ = write.send(Message::Text(json)).await;
+            tracing::info!("Sent browser registration after reconnection");
+        }
+
+        // Emit reconnected event
+        if let Some(ref handle) = params.app_handle {
+            let _ = handle.emit("tunnel-reconnected", serde_json::json!({}));
+        }
+
+        let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
+        let mut disconnect_reason: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                // Shutdown signal
+                _ = shutdown_rx.recv() => {
+                    tracing::info!("Tunnel shutdown signal received");
+                    break;
+                }
+
+                // Heartbeat
+                _ = heartbeat_interval.tick() => {
+                    let msg = TunnelMessage::heartbeat();
+                    let json = serde_json::to_string(&msg).unwrap();
+                    if write.send(Message::Text(json)).await.is_err() {
+                        disconnect_reason = Some("Failed to send heartbeat".to_string());
+                        break;
+                    }
+                }
+
+                // Outgoing messages
+                Some(msg) = rx.recv() => {
+                    let json = serde_json::to_string(&msg).unwrap();
+                    if write.send(Message::Text(json)).await.is_err() {
+                        disconnect_reason = Some("Failed to send message".to_string());
+                        break;
+                    }
+                }
+
+                // Incoming messages
+                Some(result) = read.next() => {
+                    match result {
+                        Ok(Message::Text(text)) => {
+                            if let Ok(msg) = serde_json::from_str::<TunnelMessage>(&text) {
+                                Self::handle_message(
+                                    msg, &tx, &state, &sessions, chrome_port, &app_handle_clone,
+                                    &chrome_manager_clone, &config_clone
+                                ).await;
+                            } else {
+                                tracing::warn!("Failed to parse tunnel message: {}", text);
+                            }
+                        }
+                        Ok(Message::Close(_)) => {
+                            tracing::info!("Server closed connection");
+                            disconnect_reason = Some("Server closed connection".to_string());
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::error!("WebSocket error: {}", e);
+                            disconnect_reason = Some(e.to_string());
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Update state on disconnect
+        {
+            let mut s = state.write();
+            s.connected = false;
+            s.bridge_id = None;
+        }
+        tracing::info!("Tunnel disconnected (reconnect loop)");
+
+        // Check if we should reconnect again
+        let should_reconnect = !*manually_disconnected.read();
+        if should_reconnect {
+            // Emit connection lost event
+            if let Some(ref handle) = app_handle_clone {
+                let _ = handle.emit("tunnel-connection-lost", serde_json::json!({
+                    "error": disconnect_reason.unwrap_or_else(|| "Unknown".to_string())
+                }));
+            }
+
+            // Start another reconnection loop
+            Box::pin(Self::start_reconnect_loop(
+                state,
+                manually_disconnected,
+                reconnect_cancel,
+                params,
+            )).await;
+        }
+    }
+
     /// Disconnect from the tunnel server
     pub async fn disconnect(&self) -> Result<()> {
+        // Set manual disconnect flag to prevent reconnection
+        *self.manually_disconnected.write() = true;
+
+        // Cancel any ongoing reconnection loop
+        let reconnect_cancel = self.reconnect_cancel.write().take();
+        if let Some(tx) = reconnect_cancel {
+            let _ = tx.send(()).await;
+        }
+
         // Take shutdown_tx out of lock before await
         let shutdown_tx = self.shutdown.write().take();
         if let Some(tx) = shutdown_tx {
@@ -207,6 +596,9 @@ impl TunnelClient {
         {
             let mut state = self.state.write();
             state.connected = false;
+            state.reconnecting = false;
+            state.reconnect_attempts = 0;
+            state.next_retry_ms = 0;
             state.bridge_id = None;
         }
 
@@ -594,6 +986,9 @@ impl TunnelClient {
 #[serde(rename_all = "camelCase")]
 pub struct TunnelStatus {
     pub connected: bool,
+    pub reconnecting: bool,
+    pub reconnect_attempts: u32,
+    pub next_retry_ms: u64,
     pub bridge_id: Option<String>,
     pub server_url: Option<String>,
     pub latency_ms: Option<u64>,
@@ -603,6 +998,9 @@ impl From<TunnelState> for TunnelStatus {
     fn from(state: TunnelState) -> Self {
         Self {
             connected: state.connected,
+            reconnecting: state.reconnecting,
+            reconnect_attempts: state.reconnect_attempts,
+            next_retry_ms: state.next_retry_ms,
             bridge_id: state.bridge_id,
             server_url: state.server_url,
             latency_ms: state.latency_ms,

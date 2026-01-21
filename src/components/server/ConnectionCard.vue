@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-type ConnectionStatus = 'connected' | 'disconnected' | 'connecting' | 'error'
+type ConnectionStatus = 'connected' | 'disconnected' | 'connecting' | 'reconnecting' | 'error'
 
 const props = defineProps<{
   status: ConnectionStatus
@@ -9,6 +9,8 @@ const props = defineProps<{
   latency?: number | null
   clientId?: string | null
   error?: string | null
+  reconnectAttempts?: number
+  nextRetryMs?: number
 }>()
 
 const statusConfig = computed(() => {
@@ -22,6 +24,12 @@ const statusConfig = computed(() => {
     case 'connecting':
       return {
         label: '连接中',
+        color: 'var(--status-connecting)',
+        bgColor: 'rgba(245, 158, 11, 0.1)'
+      }
+    case 'reconnecting':
+      return {
+        label: '重连中',
         color: 'var(--status-connecting)',
         bgColor: 'rgba(245, 158, 11, 0.1)'
       }
@@ -76,7 +84,7 @@ const displayUrl = computed(() => {
 
         <!-- Connecting Icon (animated) -->
         <svg
-          v-else-if="status === 'connecting'"
+          v-else-if="status === 'connecting' || status === 'reconnecting'"
           class="w-10 h-10 animate-spin"
           :style="{ color: statusConfig.color }"
           viewBox="0 0 24 24"
@@ -139,6 +147,16 @@ const displayUrl = computed(() => {
         </div>
         <div v-if="clientId">
           ID: <span style="color: var(--text-secondary)">{{ clientId.slice(0, 8) }}</span>
+        </div>
+      </div>
+
+      <!-- Reconnecting Info -->
+      <div v-if="status === 'reconnecting'" class="flex flex-col items-center gap-1 mt-3 text-sm" style="color: var(--text-muted)">
+        <div>
+          重试次数: <span style="color: var(--text-secondary)">{{ reconnectAttempts }}</span>
+        </div>
+        <div v-if="nextRetryMs && nextRetryMs > 0">
+          下次重试: <span style="color: var(--text-secondary)">{{ (nextRetryMs / 1000).toFixed(0) }}s</span>
         </div>
       </div>
 

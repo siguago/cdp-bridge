@@ -19,6 +19,7 @@ onMounted(() => {
 
 const serverStatus = computed(() => {
   if (tunnelStore.error) return 'error'
+  if (tunnelStore.reconnecting) return 'reconnecting'
   if (tunnelStore.loading) return 'connecting'
   if (tunnelStore.connected) return 'connected'
   return 'disconnected'
@@ -93,6 +94,8 @@ async function testConnection() {
           :latency="tunnelStore.latency"
           :client-id="tunnelStore.clientId"
           :error="tunnelStore.error"
+          :reconnect-attempts="tunnelStore.reconnectAttempts"
+          :next-retry-ms="tunnelStore.nextRetryMs"
         />
       </section>
 
@@ -100,7 +103,7 @@ async function testConnection() {
       <section class="section">
         <div class="space-y-2">
           <button
-            v-if="serverStatus === 'connected'"
+            v-if="serverStatus === 'connected' || serverStatus === 'reconnecting'"
             class="btn btn-secondary w-full"
             :disabled="tunnelStore.loading"
             @click="disconnect"
@@ -109,7 +112,7 @@ async function testConnection() {
               <line x1="18" y1="6" x2="6" y2="18" />
               <line x1="6" y1="6" x2="18" y2="18" />
             </svg>
-            断开连接
+            {{ serverStatus === 'reconnecting' ? '取消重连' : '断开连接' }}
           </button>
 
           <button

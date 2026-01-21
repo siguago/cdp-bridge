@@ -41,6 +41,9 @@ export interface InstanceStatus {
 // 隧道相关类型
 export interface TunnelStatus {
   connected: boolean
+  reconnecting: boolean
+  reconnectAttempts: number
+  nextRetryMs: number
   clientId?: string
   latencyMs?: number
   serverUrl?: string
@@ -68,4 +71,4 @@ export interface AppConfig {
 }
 
 // 状态类型
-export type StatusType = 'running' | 'connected' | 'stopped' | 'disconnected' | 'error' | 'connecting'
+export type StatusType = 'running' | 'connected' | 'stopped' | 'disconnected' | 'error' | 'connecting' | 'reconnecting'

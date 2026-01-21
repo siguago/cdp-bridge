@@ -8,6 +8,9 @@ export const useTunnelStore = defineStore('tunnel', () => {
 
   // 状态
   const connected = ref(false)
+  const reconnecting = ref(false)
+  const reconnectAttempts = ref(0)
+  const nextRetryMs = ref(0)
   const clientId = ref<string | null>(null)
   const serverUrl = ref<string>('')
   const latency = ref<number | null>(null)
@@ -21,6 +24,7 @@ export const useTunnelStore = defineStore('tunnel', () => {
   // 计算属性
   const status = computed<StatusType>(() => {
     if (error.value) return 'error'
+    if (reconnecting.value) return 'reconnecting'
     if (loading.value) return 'connecting'
     return connected.value ? 'connected' : 'disconnected'
   })
@@ -30,6 +34,9 @@ export const useTunnelStore = defineStore('tunnel', () => {
     try {
       const s = await tauri.getTunnelStatus()
       connected.value = s.connected
+      reconnecting.value = s.reconnecting ?? false
+      reconnectAttempts.value = s.reconnectAttempts ?? 0
+      nextRetryMs.value = s.nextRetryMs ?? 0
       clientId.value = s.clientId ?? null
       latency.value = s.latencyMs ?? null
       serverUrl.value = s.serverUrl ?? ''
@@ -65,6 +72,32 @@ export const useTunnelStore = defineStore('tunnel', () => {
       sessions.value = sessions.value.filter((s) => s.id !== session.id)
     })
     unlisteners.push(unlistenDetach)
+
+    // 监听重连中事件
+    const unlistenReconnecting = await tauri.onTunnelReconnecting((data) => {
+      reconnecting.value = true
+      reconnectAttempts.value = data.attempts
+      nextRetryMs.value = data.nextRetryMs
+      connected.value = false
+    })
+    unlisteners.push(unlistenReconnecting)
+
+    // 监听重连成功事件
+    const unlistenReconnected = await tauri.onTunnelReconnected(() => {
+      reconnecting.value = false
+      reconnectAttempts.value = 0
+      nextRetryMs.value = 0
+      fetchStatus()
+      fetchSessions()
+    })
+    unlisteners.push(unlistenReconnected)
+
+    // 监听连接丢失事件
+    const unlistenConnectionLost = await tauri.onTunnelConnectionLost((data) => {
+      connected.value = false
+      console.log('Connection lost:', data.error)
+    })
+    unlisteners.push(unlistenConnectionLost)
   }
 
   // 清理事件监听
@@ -110,6 +143,9 @@ export const useTunnelStore = defineStore('tunnel', () => {
   return {
     // 状态
     connected,
+    reconnecting,
+    reconnectAttempts,
+    nextRetryMs,
     clientId,
     serverUrl,
     latency,

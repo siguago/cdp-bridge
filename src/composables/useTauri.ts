@@ -60,6 +60,16 @@ export function useTauri() {
     onTunnelSessionDetached: (callback: (session: TunnelSession) => void): Promise<UnlistenFn> =>
       listen<TunnelSession>('tunnel-session-detached', (event) => callback(event.payload)),
 
+    // Tunnel reconnection events
+    onTunnelReconnecting: (callback: (data: { attempts: number; nextRetryMs: number }) => void): Promise<UnlistenFn> =>
+      listen<{ attempts: number; nextRetryMs: number }>('tunnel-reconnecting', (event) => callback(event.payload)),
+
+    onTunnelReconnected: (callback: () => void): Promise<UnlistenFn> =>
+      listen('tunnel-reconnected', () => callback()),
+
+    onTunnelConnectionLost: (callback: (data: { error: string }) => void): Promise<UnlistenFn> =>
+      listen<{ error: string }>('tunnel-connection-lost', (event) => callback(event.payload)),
+
     onLog: (callback: (log: { level: string; message: string }) => void): Promise<UnlistenFn> =>
       listen<{ level: string; message: string }>('log', (event) => callback(event.payload)),
   }
