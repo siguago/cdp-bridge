@@ -4,8 +4,7 @@ use crate::chrome::{ChromeStatus, InstanceStatus};
 use crate::config::{AppConfig, ChromeInstance};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
-use crate::tunnel::client::TunnelStatus;
-use crate::tunnel::SessionInfo;
+use crate::tunnel::TunnelStatus;
 
 // ============================================================================
 // Chrome 实例管理命令
@@ -299,13 +298,9 @@ pub async fn connect_tunnel(
 ) -> Result<()> {
     tracing::info!("IPC: connect_tunnel to {}", server_url);
 
-    let (client_name, chrome_port) = {
+    let client_name = {
         let config = state.config.read();
-        let port = config
-            .get_active_instance()
-            .map(|i| i.port)
-            .unwrap_or(9222);
-        (config.client_name.clone(), port)
+        config.client_name.clone()
     };
 
     state
@@ -314,7 +309,6 @@ pub async fn connect_tunnel(
             &server_url,
             &auth_key,
             &client_name,
-            chrome_port,
             Some(app_handle),
             Some(state.chrome_manager.clone()),
             Some(state.config.clone()),
@@ -336,11 +330,6 @@ pub async fn get_tunnel_status(state: State<'_, AppState>) -> Result<TunnelStatu
     Ok(TunnelStatus::from(tunnel_state))
 }
 
-/// 获取隧道会话列表
-#[tauri::command]
-pub async fn get_tunnel_sessions(state: State<'_, AppState>) -> Result<Vec<SessionInfo>> {
-    Ok(state.tunnel_client.get_sessions())
-}
 
 /// 测试隧道连接结果
 #[derive(serde::Serialize)]

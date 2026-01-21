@@ -1,5 +1,6 @@
 mod chrome;
 mod cdp;
+mod proto;
 mod tunnel;
 mod commands;
 mod config;
@@ -68,7 +69,6 @@ pub fn run() {
             commands::connect_tunnel,
             commands::disconnect_tunnel,
             commands::get_tunnel_status,
-            commands::get_tunnel_sessions,
             commands::test_tunnel_connection,
             // 配置命令
             commands::get_config,

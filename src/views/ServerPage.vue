@@ -197,7 +197,7 @@ async function testConnection() {
               v-model="configStore.config.serverUrl"
               type="text"
               class="input"
-              placeholder="wss://server.com/ws/tunnel"
+              placeholder="ws://localhost:8000/api/tunnel/ws"
               @input="markDirty"
             />
           </div>
