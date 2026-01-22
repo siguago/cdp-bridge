@@ -56,6 +56,12 @@ pub fn run() {
                 chrome_process_monitor(app_handle_for_monitor).await;
             });
 
+            // Auto-connect tunnel if enabled
+            let app_handle_for_tunnel = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                auto_connect_tunnel(app_handle_for_tunnel).await;
+            });
+
             tracing::info!("CDP Bridge initialized successfully");
             Ok(())
         })
@@ -229,5 +235,52 @@ async fn chrome_process_monitor(app_handle: tauri::AppHandle) {
 
         // 4. Emit event to notify frontend to refresh status
         let _ = app_handle.emit("chrome-status-changed", ());
+    }
+}
+
+/// 自动连接隧道
+async fn auto_connect_tunnel(app_handle: tauri::AppHandle) {
+    // Wait a bit to ensure everything is ready
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let state = app_handle.state::<AppState>();
+
+    let (server_url, auth_key, client_name, auto_connect) = {
+        let config = state.config.read();
+        (
+            config.server_url.clone(),
+            config.auth_key.clone(),
+            config.client_name.clone(),
+            config.auto_connect,
+        )
+    };
+
+    if !auto_connect {
+        tracing::info!("Auto-connect disabled");
+        return;
+    }
+
+    if server_url.is_empty() {
+        tracing::warn!("Auto-connect enabled but server URL is empty");
+        return;
+    }
+
+    tracing::info!("Auto-connecting to tunnel server: {}", server_url);
+
+    if let Err(e) = state
+        .tunnel_client
+        .connect(
+            &server_url,
+            &auth_key,
+            &client_name,
+            Some(app_handle.clone()),
+            Some(state.chrome_manager.clone()),
+            Some(state.config.clone()),
+        )
+        .await
+    {
+        tracing::error!("Failed to auto-connect tunnel: {}", e);
+    } else {
+        tracing::info!("Auto-connect initiated successfully");
     }
 }
