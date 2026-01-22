@@ -6,9 +6,11 @@ proto:
 
 # 打包源码（传输到其他机器构建）
 # 包含 proto/ 目录，因为 build.rs 引用 ../../proto/tunnel.proto
+# COPYFILE_DISABLE=1 和 --no-mac-metadata 防止 macOS 创建 ._* AppleDouble 文件
 pack:
 	$(eval TIMESTAMP := $(shell date +%Y%m%d-%H%M%S))
-	cd .. && tar --exclude='node_modules' \
+	cd .. && COPYFILE_DISABLE=1 tar --no-mac-metadata \
+		--exclude='node_modules' \
 		--exclude='src-tauri/target' \
 		--exclude='dist' \
 		--exclude='.git' \

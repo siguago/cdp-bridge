@@ -33,6 +33,7 @@ fn normalize_path_for_chrome(path: &str) -> String {
 fn get_short_path_if_needed(path: &str) -> String {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Path;
 
     // Check if path contains non-ASCII characters
     if path.is_ascii() {
@@ -247,14 +248,13 @@ impl ChromeManager {
                     // 本程序启动的实例，正常关闭
                     tracing::info!("Stopping Chrome instance: {}", instance_id);
 
-                    let pid = child.id();
-
                     // Graceful shutdown - platform-specific implementations
                     // macOS/Linux: Send SIGTERM for graceful shutdown
                     // Windows: Use TerminateProcess (via child.kill()) as Windows doesn't have SIGTERM
                     #[cfg(target_os = "macos")]
                     {
                         // SIGTERM allows Chrome to save state and close gracefully
+                        let pid = child.id();
                         unsafe {
                             libc::kill(pid as i32, libc::SIGTERM);
                         }
