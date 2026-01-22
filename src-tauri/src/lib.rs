@@ -11,7 +11,7 @@ mod tray;
 
 use state::AppState;
 use std::time::Duration;
-use tauri::{Emitter, Manager};
+use tauri::{image::Image, Emitter, Manager};
 use tauri_plugin_autostart::MacosLauncher;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -42,6 +42,13 @@ pub fn run() {
 
             // Setup system tray
             tray::setup_tray(app)?;
+
+            // Set window icon (use ICO on Windows for crisp taskbar icon)
+            #[cfg(target_os = "windows")]
+            if let Some(window) = app.get_webview_window("main") {
+                let icon = Image::from_bytes(include_bytes!("../icons/icon.ico"))?;
+                window.set_icon(icon)?;
+            }
 
             // Auto-start instances marked with auto_start flag
             // Get the state from Tauri's managed state for async task
