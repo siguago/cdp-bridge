@@ -72,36 +72,51 @@ pub fn run() {
             tracing::info!("CDP Bridge initialized successfully");
             Ok(())
         })
-        // Handle window close events to ensure proper cleanup
+        // Handle window close events
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // Prevent default close to perform cleanup first
-                api.prevent_close();
-
                 let app_handle = window.app_handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    tracing::info!("Window close requested, performing cleanup...");
+                let state = app_handle.state::<AppState>();
 
-                    let state = app_handle.state::<AppState>();
+                // Check if minimize_to_tray is enabled
+                let minimize_to_tray = {
+                    let config = state.config.read();
+                    config.minimize_to_tray
+                };
 
-                    // Disconnect tunnel first
-                    if let Err(e) = state.tunnel_client.disconnect().await {
-                        tracing::warn!("Failed to disconnect tunnel on close: {}", e);
-                    } else {
-                        tracing::info!("Tunnel disconnected on close");
-                    }
+                if minimize_to_tray {
+                    // Hide window instead of closing
+                    api.prevent_close();
+                    let _ = window.hide();
+                    tracing::info!("Window hidden to system tray");
+                } else {
+                    // Actually close: perform cleanup first
+                    api.prevent_close();
 
-                    // Stop all Chrome instances
-                    if let Err(e) = state.chrome_manager.stop_all().await {
-                        tracing::warn!("Failed to stop Chrome instances on close: {}", e);
-                    } else {
-                        tracing::info!("Chrome instances stopped on close");
-                    }
+                    tauri::async_runtime::spawn(async move {
+                        tracing::info!("Window close requested, performing cleanup...");
 
-                    // Now actually exit
-                    tracing::info!("Cleanup complete, exiting application");
-                    app_handle.exit(0);
-                });
+                        let state = app_handle.state::<AppState>();
+
+                        // Disconnect tunnel first
+                        if let Err(e) = state.tunnel_client.disconnect().await {
+                            tracing::warn!("Failed to disconnect tunnel on close: {}", e);
+                        } else {
+                            tracing::info!("Tunnel disconnected on close");
+                        }
+
+                        // Stop all Chrome instances
+                        if let Err(e) = state.chrome_manager.stop_all().await {
+                            tracing::warn!("Failed to stop Chrome instances on close: {}", e);
+                        } else {
+                            tracing::info!("Chrome instances stopped on close");
+                        }
+
+                        // Now actually exit
+                        tracing::info!("Cleanup complete, exiting application");
+                        app_handle.exit(0);
+                    });
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
