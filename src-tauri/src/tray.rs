@@ -19,16 +19,14 @@ pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> Result<(), Box<dyn std::er
     #[cfg(not(target_os = "windows"))]
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
 
-    let mut builder = TrayIconBuilder::new()
+    let builder = TrayIconBuilder::new()
         .icon(icon)
         .menu(&menu)
         .show_menu_on_left_click(false);
 
     // macOS: use icon as template (adapts to light/dark mode)
     #[cfg(target_os = "macos")]
-    {
-        builder = builder.icon_as_template(true);
-    }
+    let builder = builder.icon_as_template(true);
 
     let _tray = builder
         .on_menu_event(|app, event| match event.id.as_ref() {
