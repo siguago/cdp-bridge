@@ -1,4 +1,5 @@
 use tauri::{
+    image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager, Runtime,
@@ -12,9 +13,24 @@ pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> Result<(), Box<dyn std::er
 
     let menu = Menu::with_items(app, &[&toggle, &quit])?;
 
-    let _tray = TrayIconBuilder::new()
+    // Load platform-specific tray icon (embedded at compile time)
+    #[cfg(target_os = "windows")]
+    let icon = Image::from_bytes(include_bytes!("../icons/icon.ico"))?;
+    #[cfg(not(target_os = "windows"))]
+    let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
+
+    let mut builder = TrayIconBuilder::new()
+        .icon(icon)
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(false);
+
+    // macOS: use icon as template (adapts to light/dark mode)
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.icon_as_template(true);
+    }
+
+    let _tray = builder
         .on_menu_event(|app, event| match event.id.as_ref() {
             "toggle" => {
                 if let Some(window) = app.get_webview_window("main") {
