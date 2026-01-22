@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <!-- 主渐变背景 -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#4F46E5"/>
+      <stop offset="50%" style="stop-color:#6366F1"/>
+      <stop offset="100%" style="stop-color:#818CF8"/>
+    </linearGradient>
+
+    <!-- 发光效果 -->
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="8" result="coloredBlur"/>
+      <feMerge>
+        <feMergeNode in="coloredBlur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- 连接线渐变 -->
+    <linearGradient id="lineGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" style="stop-color:#60A5FA"/>
+      <stop offset="50%" style="stop-color:#A78BFA"/>
+      <stop offset="100%" style="stop-color:#F472B6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 圆角矩形背景 -->
+  <rect x="32" y="32" width="448" height="448" rx="80" ry="80" fill="url(#bgGrad)"/>
+
+  <!-- 左侧节点 - Chrome风格圆环 -->
+  <g transform="translate(140, 256)">
+    <!-- 外环 -->
+    <circle cx="0" cy="0" r="65" fill="none" stroke="rgba(255,255,255,0.9)" stroke-width="14"/>
+    <!-- 内核 -->
+    <circle cx="0" cy="0" r="28" fill="#60A5FA"/>
+    <!-- 高光 -->
+    <circle cx="-8" cy="-8" r="10" fill="rgba(255,255,255,0.6)"/>
+  </g>
+
+  <!-- 右侧节点 - 代码括号风格 -->
+  <g transform="translate(372, 256)">
+    <!-- 外环 -->
+    <circle cx="0" cy="0" r="65" fill="none" stroke="rgba(255,255,255,0.9)" stroke-width="14"/>
+    <!-- 尖括号 > -->
+    <path d="M-22 -28 L15 0 L-22 28" fill="none" stroke="#F472B6" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- 连接桥梁 - 双线设计 -->
+  <g filter="url(#glow)">
+    <!-- 上方连接线 -->
+    <path d="M205 220 Q256 180 307 220" fill="none" stroke="url(#lineGrad)" stroke-width="10" stroke-linecap="round"/>
+    <!-- 下方连接线 -->
+    <path d="M205 292 Q256 332 307 292" fill="none" stroke="url(#lineGrad)" stroke-width="10" stroke-linecap="round"/>
+  </g>
+
+  <!-- 中心数据流动点 -->
+  <circle cx="256" cy="200" r="8" fill="#60A5FA" opacity="0.9"/>
+  <circle cx="256" cy="256" r="6" fill="#A78BFA" opacity="0.8"/>
+  <circle cx="256" cy="312" r="8" fill="#F472B6" opacity="0.9"/>
+</svg>
