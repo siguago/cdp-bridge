@@ -5,6 +5,7 @@ proto:
 	../scripts/rebuild-proto.sh rust
 
 # 打包源码（传输到其他机器构建）
+# 包含 proto/ 目录，因为 build.rs 引用 ../../proto/tunnel.proto
 pack:
 	$(eval TIMESTAMP := $(shell date +%Y%m%d-%H%M%S))
 	cd .. && tar --exclude='node_modules' \
@@ -12,7 +13,8 @@ pack:
 		--exclude='dist' \
 		--exclude='.git' \
 		--exclude='.DS_Store' \
-		-czvf cdp-bridge-$(TIMESTAMP).tar.gz cdp-bridge/ && \
+		--exclude='._*' \
+		-czvf cdp-bridge-$(TIMESTAMP).tar.gz cdp-bridge/ proto/ && \
 	ls -lh cdp-bridge-$(TIMESTAMP).tar.gz
 
 # 清理所有构建产物
