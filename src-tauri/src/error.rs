@@ -15,8 +15,8 @@ pub enum AppError {
     #[error("Chrome startup timeout")]
     ChromeStartupTimeout,
 
-    #[error("Port {0} is already in use by another application")]
-    PortInUse(u16),
+    #[error("端口 {0} 不可用: {1}")]
+    PortInUse(u16, String),
 
     #[error("CDP connection failed: {0}")]
     CDPConnectionFailed(String),

@@ -91,8 +91,8 @@ fn get_user_data_dir_arg(user_data_dir: &str) -> String {
 }
 
 /// 检查端口是否可用（未被占用）
-fn is_port_available(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+fn check_port_available(port: u16) -> std::io::Result<()> {
+    std::net::TcpListener::bind(("127.0.0.1", port)).map(|_| ())
 }
 
 /// 运行中的 Chrome 进程信息
@@ -126,7 +126,7 @@ impl ChromeManager {
         }
 
         // 2. 检查端口是否被占用
-        if !is_port_available(instance.port) {
+        if let Err(e) = check_port_available(instance.port) {
             // 端口被占用，检查是否是已开启 CDP 的 Chrome 进程
             if self.check_cdp_available(instance.port).await {
                 // 是 Chrome CDP 端口，直接作为外部实例连接
@@ -156,11 +156,27 @@ impl ChromeManager {
                 return Ok(());
             } else {
                 // 不是 Chrome CDP 端口，报告端口占用错误
+                let msg = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    #[cfg(target_os = "windows")]
+                    {
+                        format!("端口 {} 访问被拒绝 (可能被系统或 Hyper-V 保留)", instance.port)
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        format!("端口 {} 访问被拒绝 (权限不足)", instance.port)
+                    }
+                } else if e.kind() == std::io::ErrorKind::AddrInUse {
+                    "地址已被占用".to_string()
+                } else {
+                    format!("绑定失败: {}", e)
+                };
+
                 tracing::warn!(
-                    "Port {} is in use by a non-Chrome process",
-                    instance.port
+                    "Port {} unavailable: {}",
+                    instance.port,
+                    msg
                 );
-                return Err(AppError::PortInUse(instance.port));
+                return Err(AppError::PortInUse(instance.port, msg));
             }
         }
 
@@ -361,7 +377,7 @@ impl ChromeManager {
                 }
                 None => {
                     // 外部实例，通过端口检查（端口被占用说明还在运行）
-                    if is_port_available(running.port) {
+                    if check_port_available(running.port).is_ok() {
                         // 端口已释放，Chrome 已退出
                         processes.remove(instance_id);
                         false
@@ -474,7 +490,7 @@ impl ChromeManager {
                     }
                     None => {
                         // External instance - check if port is still in use
-                        if is_port_available(running.port) {
+                        if check_port_available(running.port).is_ok() {
                             // Port is available, Chrome has exited
                             tracing::debug!(
                                 "External Chrome instance {} (port {}) has exited",

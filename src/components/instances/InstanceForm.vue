@@ -1,126 +1,149 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
-import { open } from '@tauri-apps/plugin-dialog'
-import { useChromeStore } from '../../stores/chrome'
-import { useTauri, normalizePath } from '../../composables/useTauri'
+import { ref, computed, onMounted } from 'vue';
+import { open } from '@tauri-apps/plugin-dialog';
+import { useChromeStore } from '../../stores/chrome';
+import { useTauri, normalizePath } from '../../composables/useTauri';
 
 const props = defineProps<{
-  instanceId: string | null
-}>()
+  instanceId: string | null;
+}>();
 
 const emit = defineEmits<{
-  close: []
-  save: []
-}>()
+  close: [];
+  save: [];
+}>();
 
-const chromeStore = useChromeStore()
-const tauri = useTauri()
+const chromeStore = useChromeStore();
+const tauri = useTauri();
 
-const name = ref('')
-const port = ref(9222)
-const userDataDir = ref('')
-const autoStart = ref(false)
-const loading = ref(false)
-const error = ref('')
-const baseDir = ref('')
+const name = ref('');
+const port = ref(9222);
+const userDataDir = ref('');
+const autoStart = ref(false);
+const loading = ref(false);
+const error = ref('');
+const baseDir = ref('');
 
-const isEdit = computed(() => !!props.instanceId)
-const title = computed(() => isEdit.value ? '编辑实例' : '创建实例')
+const isEdit = computed(() => !!props.instanceId);
+const title = computed(() => (isEdit.value ? '编辑实例' : '创建实例'));
 
 const instance = computed(() =>
-  props.instanceId ? chromeStore.instances.find(i => i.id === props.instanceId) : null
-)
+  props.instanceId
+    ? chromeStore.instances.find((i) => i.id === props.instanceId)
+    : null,
+);
 
 onMounted(async () => {
   // Get the base directory for display
   try {
-    baseDir.value = await tauri.getChromeProfilesBaseDir()
+    baseDir.value = await tauri.getChromeProfilesBaseDir();
   } catch (e) {
-    console.error('Failed to get base dir:', e)
+    console.error('Failed to get base dir:', e);
   }
 
   if (instance.value) {
-    name.value = instance.value.name
-    port.value = instance.value.port
-    userDataDir.value = instance.value.userDataDir
-    autoStart.value = instance.value.autoStart
+    name.value = instance.value.name;
+    port.value = instance.value.port;
+    userDataDir.value = instance.value.userDataDir;
+    autoStart.value = instance.value.autoStart;
   } else {
-    // Default values for new instance
-    const existingPorts = chromeStore.instances.map(i => i.port)
-    let newPort = 9222
+    // 新实例的默认值
+    const existingPorts = chromeStore.instances.map((i) => i.port);
+    // 9222 经常在 Windows Hyper-V 的保留端口范围内 (如 9215-9314)，
+    // 为了减少冲突，默认使用 19222 开始
+    let newPort = 19222;
     while (existingPorts.includes(newPort)) {
-      newPort++
+      newPort++;
     }
-    port.value = newPort
-    name.value = `Chrome ${chromeStore.instances.length + 1}`
-    userDataDir.value = '' // Empty means auto-generate
+    port.value = newPort;
+    name.value = `Chrome ${chromeStore.instances.length + 1}`;
+    userDataDir.value = ''; // Empty means auto-generate
   }
-})
+});
 
 async function browseDirectory() {
   try {
     const selected = await open({
       directory: true,
       multiple: false,
-      title: '选择 Chrome 用户数据目录'
-    })
+      title: '选择 Chrome 用户数据目录',
+    });
     if (selected && typeof selected === 'string') {
-      userDataDir.value = selected
+      userDataDir.value = selected;
     }
   } catch (e) {
-    console.error('Failed to open directory picker:', e)
+    console.error('Failed to open directory picker:', e);
   }
 }
 
 async function handleSave() {
-  error.value = ''
+  error.value = '';
 
   if (!name.value.trim()) {
-    error.value = '请输入实例名称'
-    return
+    error.value = '请输入实例名称';
+    return;
   }
 
   if (port.value < 1024 || port.value > 65535) {
-    error.value = '端口必须在 1024-65535 之间'
-    return
+    error.value = '端口必须在 1024-65535 之间';
+    return;
   }
 
   // Check for port conflict
   const conflictInstance = chromeStore.instances.find(
-    i => i.port === port.value && i.id !== props.instanceId
-  )
+    (i) => i.port === port.value && i.id !== props.instanceId,
+  );
   if (conflictInstance) {
-    error.value = `端口 ${port.value} 已被 "${conflictInstance.name}" 使用`
-    return
+    error.value = `端口 ${port.value} 已被 "${conflictInstance.name}" 使用`;
+    return;
   }
 
-  loading.value = true
+  loading.value = true;
   try {
     if (isEdit.value && props.instanceId) {
-      await chromeStore.updateInstance(props.instanceId, name.value.trim(), port.value, autoStart.value)
+      await chromeStore.updateInstance(
+        props.instanceId,
+        name.value.trim(),
+        port.value,
+        autoStart.value,
+      );
     } else {
       // Pass userDataDir only if specified, otherwise undefined for auto-generate
-      const customDir = userDataDir.value.trim() || undefined
-      await chromeStore.createInstance(name.value.trim(), port.value, customDir, autoStart.value)
+      const customDir = userDataDir.value.trim() || undefined;
+      await chromeStore.createInstance(
+        name.value.trim(),
+        port.value,
+        customDir,
+        autoStart.value,
+      );
     }
-    emit('save')
+    emit('save');
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
+    error.value = e instanceof Error ? e.message : String(e);
   } finally {
-    loading.value = false
+    loading.value = false;
   }
 }
 </script>
 
 <template>
   <Teleport to="body">
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4" style="background: rgba(0, 0, 0, 0.6);">
+    <div
+      class="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style="background: rgba(0, 0, 0, 0.6)"
+    >
       <div class="card w-full max-w-sm" @click.stop>
         <!-- Header -->
         <div class="flex items-center justify-between mb-4">
           <h2 class="text-lg font-semibold">{{ title }}</h2>
           <button class="btn btn-ghost btn-xs" @click="$emit('close')">
-            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg
+              class="w-5 h-5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
               <line x1="18" y1="6" x2="6" y2="18" />
               <line x1="6" y1="6" x2="18" y2="18" />
             </svg>
@@ -131,7 +154,10 @@ async function handleSave() {
         <div class="space-y-4 max-h-80 overflow-y-auto">
           <!-- Name -->
           <div>
-            <label class="block text-sm mb-1.5" style="color: var(--text-secondary)">
+            <label
+              class="block text-sm mb-1.5"
+              style="color: var(--text-secondary)"
+            >
               实例名称
             </label>
             <input
@@ -144,7 +170,10 @@ async function handleSave() {
 
           <!-- Port -->
           <div>
-            <label class="block text-sm mb-1.5" style="color: var(--text-secondary)">
+            <label
+              class="block text-sm mb-1.5"
+              style="color: var(--text-secondary)"
+            >
               调试端口
             </label>
             <input
@@ -159,9 +188,14 @@ async function handleSave() {
 
           <!-- User Data Directory (only for new instances) -->
           <div v-if="!isEdit">
-            <label class="block text-sm mb-1.5" style="color: var(--text-secondary)">
+            <label
+              class="block text-sm mb-1.5"
+              style="color: var(--text-secondary)"
+            >
               数据目录
-              <span class="text-xs" style="color: var(--text-muted)">（可选）</span>
+              <span class="text-xs" style="color: var(--text-muted)"
+                >（可选）</span
+              >
             </label>
             <div class="flex gap-2">
               <input
@@ -176,24 +210,39 @@ async function handleSave() {
                 @click="browseDirectory"
                 title="浏览..."
               >
-                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                <svg
+                  class="w-4 h-4"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path
+                    d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
+                  />
                 </svg>
               </button>
             </div>
             <p class="text-xs mt-1" style="color: var(--text-muted)">
-              {{ baseDir ? `留空则自动创建于: ${normalizePath(baseDir)}` : '指定 Chrome 用户数据目录，留空则自动生成' }}
+              {{
+                baseDir
+                  ? `留空则自动创建于: ${normalizePath(baseDir)}`
+                  : '指定 Chrome 用户数据目录，留空则自动生成'
+              }}
             </p>
           </div>
 
           <!-- Show current directory for edit mode -->
           <div v-if="isEdit && instance">
-            <label class="block text-sm mb-1.5" style="color: var(--text-secondary)">
+            <label
+              class="block text-sm mb-1.5"
+              style="color: var(--text-secondary)"
+            >
               数据目录
             </label>
             <div
               class="input text-sm truncate"
-              style="background: var(--bg-elevated); cursor: default;"
+              style="background: var(--bg-elevated); cursor: default"
               :title="normalizePath(instance.userDataDir)"
             >
               {{ normalizePath(instance.userDataDir) }}
@@ -216,7 +265,10 @@ async function handleSave() {
           </div>
 
           <!-- Error -->
-          <div v-if="error" class="p-3 rounded-lg text-sm bg-red-500/10 text-red-400">
+          <div
+            v-if="error"
+            class="p-3 rounded-lg text-sm bg-red-500/10 text-red-400"
+          >
             {{ error }}
           </div>
         </div>
