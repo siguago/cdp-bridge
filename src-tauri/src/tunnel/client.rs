@@ -210,7 +210,7 @@ impl TunnelClient {
             }
         };
 
-        match auth_result.payload {
+        let auth_bridge_id = match auth_result.payload {
             Some(Payload::AuthResult(AuthResult {
                 success: true,
                 bridge_id,
@@ -224,6 +224,7 @@ impl TunnelClient {
                 state.bridge_id = Some(bridge_id.clone());
                 state.server_url = Some(params.server_url.clone());
                 tracing::info!("Authenticated successfully, bridge_id: {}", bridge_id);
+                bridge_id
             }
             Some(Payload::AuthResult(AuthResult {
                 success: false,
@@ -235,7 +236,7 @@ impl TunnelClient {
             _ => {
                 return Err(AppError::TunnelAuthFailed("Unexpected response".to_string()));
             }
-        }
+        };
 
         // Create message channels
         let (tx, mut rx) = mpsc::channel::<TunnelMessage>(100);
@@ -260,7 +261,7 @@ impl TunnelClient {
                 let instances = config.read().chrome_instances.clone();
                 for instance in instances {
                     if manager.is_instance_running(&instance.id) {
-                        let chrome_id = format!("chrome-{}", instance.port);
+                        let chrome_id = format!("chrome-{}-{}", auth_bridge_id, instance.port);
                         let reg_msg = TunnelMessage {
                             payload: Some(Payload::RegisterChrome(RegisterChrome {
                                 chrome_id: chrome_id.clone(),
@@ -552,7 +553,7 @@ impl TunnelClient {
                                     let instances = config.read().chrome_instances.clone();
                                     for instance in instances {
                                         if manager.is_instance_running(&instance.id) {
-                                            let chrome_id = format!("chrome-{}", instance.port);
+                                            let chrome_id = format!("chrome-{}-{}", bridge_id, instance.port);
                                             let reg_msg = TunnelMessage {
                                                 payload: Some(Payload::RegisterChrome(RegisterChrome {
                                                     chrome_id: chrome_id.clone(),
@@ -1025,8 +1026,13 @@ impl TunnelClient {
         self.state.read().clone()
     }
 
-    /// Register a Chrome instance
-    #[allow(dead_code)] // Will be used when Chrome registration feature is implemented
+    /// Get the current bridge ID (if connected)
+    /// Returns Some(bridge_id) when connected, None otherwise
+    pub fn get_bridge_id(&self) -> Option<String> {
+        self.state.read().bridge_id.clone()
+    }
+
+    /// Register a Chrome instance with the tunnel server
     pub async fn register_chrome(&self, chrome_id: &str, host: &str, port: u16) -> Result<()> {
         let sender = self.sender.read().clone();
         if let Some(tx) = sender {
@@ -1150,8 +1156,7 @@ impl TunnelClient {
         }
     }
 
-    /// Unregister a Chrome instance
-    #[allow(dead_code)] // Will be used when Chrome registration feature is implemented
+    /// Unregister a Chrome instance from the tunnel server
     pub async fn unregister_chrome(&self, chrome_id: &str) -> Result<()> {
         let sender = self.sender.read().clone();
         if let Some(tx) = sender {

@@ -149,7 +149,31 @@ pub async fn start_chrome_instance(
     };
 
     match instance {
-        Some(inst) => state.chrome_manager.start_instance(&inst).await,
+        Some(inst) => {
+            // Start the Chrome instance
+            state.chrome_manager.start_instance(&inst).await?;
+
+            // If tunnel is connected, register the Chrome instance
+            if let Some(bridge_id) = state.tunnel_client.get_bridge_id() {
+                let chrome_id = format!("chrome-{}-{}", bridge_id, inst.port);
+                if let Err(e) = state
+                    .tunnel_client
+                    .register_chrome(&chrome_id, "127.0.0.1", inst.port)
+                    .await
+                {
+                    // Registration failure should not fail the start operation
+                    tracing::warn!(
+                        "Failed to register Chrome instance {} with tunnel: {}",
+                        chrome_id,
+                        e
+                    );
+                } else {
+                    tracing::info!("Registered Chrome instance {} with tunnel", chrome_id);
+                }
+            }
+
+            Ok(())
+        }
         None => Err(AppError::ChromeStartFailed(format!(
             "Instance not found: {}",
             instance_id
@@ -164,6 +188,31 @@ pub async fn stop_chrome_instance(
     instance_id: String,
 ) -> Result<()> {
     tracing::info!("IPC: stop_chrome_instance {}", instance_id);
+
+    // Get instance info for unregistration (need port for chrome_id)
+    let instance = {
+        let db = state.database.lock();
+        db.get_instance(&instance_id)?
+    };
+
+    // If tunnel is connected and instance exists, unregister the Chrome first
+    if let Some(ref inst) = instance {
+        if let Some(bridge_id) = state.tunnel_client.get_bridge_id() {
+            let chrome_id = format!("chrome-{}-{}", bridge_id, inst.port);
+            if let Err(e) = state.tunnel_client.unregister_chrome(&chrome_id).await {
+                // Unregistration failure should not fail the stop operation
+                tracing::warn!(
+                    "Failed to unregister Chrome instance {} from tunnel: {}",
+                    chrome_id,
+                    e
+                );
+            } else {
+                tracing::info!("Unregistered Chrome instance {} from tunnel", chrome_id);
+            }
+        }
+    }
+
+    // Stop the Chrome instance
     state.chrome_manager.stop_instance(&instance_id).await
 }
 
