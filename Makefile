@@ -6,13 +6,14 @@ proto:
 
 # 打包源码（传输到其他机器构建）
 pack:
+	$(eval TIMESTAMP := $(shell date +%Y%m%d-%H%M%S))
 	cd .. && tar --exclude='node_modules' \
 		--exclude='src-tauri/target' \
 		--exclude='dist' \
 		--exclude='.git' \
 		--exclude='.DS_Store' \
-		-czvf cdp-bridge.tar.gz cdp-bridge/ && \
-	ls -lh cdp-bridge.tar.gz
+		-czvf cdp-bridge-$(TIMESTAMP).tar.gz cdp-bridge/ && \
+	ls -lh cdp-bridge-$(TIMESTAMP).tar.gz
 
 # 清理所有构建产物
 clean:
