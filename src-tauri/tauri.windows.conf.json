@@ -5,5 +5,8 @@
       "iconPath": "icons/icon.ico",
       "iconAsTemplate": false
     }
+  },
+  "bundle": {
+    "targets": []
   }
 }
