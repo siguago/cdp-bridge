@@ -1191,8 +1191,8 @@ fn current_timestamp() -> u64 {
 /// Generate a random nonce for HMAC authentication
 fn generate_nonce() -> String {
     use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let bytes: [u8; 16] = rng.gen();
+    let mut rng = rand::rng();
+    let bytes: [u8; 16] = rng.random();
     hex::encode(bytes)
 }
 

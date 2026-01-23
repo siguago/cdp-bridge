@@ -1,6 +1,6 @@
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use crate::cdp::CDPClient;
@@ -203,6 +203,9 @@ impl ChromeManager {
             "Using normalized user data dir: {}",
             normalized_user_data_dir
         );
+
+        // 抑制 Chrome 的 stdout/stderr 输出（Google Updater、Crashpad 等无关日志）
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
         // 通用参数
         cmd.arg(format!("--remote-debugging-port={}", instance.port))

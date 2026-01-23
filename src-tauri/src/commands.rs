@@ -429,3 +429,35 @@ pub async fn set_app_autostart(app_handle: AppHandle, enabled: bool) -> Result<(
 
     Ok(())
 }
+
+// ============================================================================
+// 日志命令
+// ============================================================================
+
+/// 获取日志文件夹路径
+#[tauri::command]
+pub fn get_logs_dir() -> String {
+    crate::logging::get_log_dir().to_string_lossy().to_string()
+}
+
+/// 打开日志文件夹
+#[tauri::command]
+pub async fn open_logs_folder(app_handle: AppHandle) -> Result<()> {
+    use tauri_plugin_opener::OpenerExt;
+
+    let log_dir = crate::logging::get_log_dir();
+
+    // Ensure log directory exists
+    if let Err(e) = std::fs::create_dir_all(&log_dir) {
+        return Err(AppError::ConfigError(format!(
+            "Failed to create logs directory: {}",
+            e
+        )));
+    }
+
+    // Open with system file manager
+    app_handle
+        .opener()
+        .reveal_item_in_dir(&log_dir)
+        .map_err(|e| AppError::ConfigError(format!("Failed to open logs folder: {}", e)))
+}

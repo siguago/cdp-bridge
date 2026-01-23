@@ -1,15 +1,26 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { ref, onMounted } from 'vue'
 import { useConfigStore } from '@/stores/config'
+import { useTauri, normalizePath } from '@/composables/useTauri'
 
 const emit = defineEmits<{
   close: []
 }>()
 
 const configStore = useConfigStore()
+const tauri = useTauri()
 
-onMounted(() => {
+const logsDir = ref('')
+const logsError = ref('')
+
+onMounted(async () => {
   configStore.load()
+  try {
+    logsDir.value = normalizePath(await tauri.getLogsDir())
+  } catch (e) {
+    console.error('Failed to get logs directory:', e)
+    logsDir.value = '(无法获取)'
+  }
 })
 
 async function handleSave() {
@@ -19,6 +30,18 @@ async function handleSave() {
 
 async function toggleAppAutostart() {
   await configStore.setAppAutostart(!configStore.appAutostart)
+}
+
+async function openLogsFolder() {
+  logsError.value = ''
+  try {
+    await tauri.openLogsFolder()
+  } catch (e) {
+    console.error('Failed to open logs folder:', e)
+    logsError.value = '打开失败'
+    // 3秒后自动清除错误提示
+    setTimeout(() => { logsError.value = '' }, 3000)
+  }
 }
 </script>
 
@@ -104,6 +127,27 @@ async function toggleAppAutostart() {
                 >
                   <span class="switch-thumb" />
                 </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Logs Section -->
+          <div class="section">
+            <div class="card">
+              <div class="text-xs text-gray-500 mb-2 truncate" :title="logsDir">
+                日志位置: {{ logsDir }}
+              </div>
+              <button
+                class="btn btn-secondary btn-sm w-full flex items-center justify-center gap-2"
+                @click="openLogsFolder"
+              >
+                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                </svg>
+                打开日志文件夹
+              </button>
+              <div v-if="logsError" class="text-xs mt-1" style="color: var(--danger)">
+                {{ logsError }}
               </div>
             </div>
           </div>

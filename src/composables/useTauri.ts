@@ -72,6 +72,10 @@ export function useTauri() {
     getAppAutostart: () => invoke<boolean>('get_app_autostart'),
     setAppAutostart: (enabled: boolean) => invoke<void>('set_app_autostart', { enabled }),
 
+    // 日志命令
+    getLogsDir: () => invoke<string>('get_logs_dir'),
+    openLogsFolder: () => invoke<void>('open_logs_folder'),
+
     // 事件监听
     onChromeStatusChange: (callback: (status: ChromeStatus) => void): Promise<UnlistenFn> =>
       listen<ChromeStatus>('chrome-status-changed', (event) => callback(event.payload)),

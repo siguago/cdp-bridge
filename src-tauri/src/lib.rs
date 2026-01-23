@@ -6,30 +6,29 @@ mod commands;
 mod config;
 mod database;
 mod error;
+mod logging;
 mod state;
 mod tray;
 
 use state::AppState;
 use std::time::Duration;
-use tauri::{image::Image, Emitter, Manager};
+use tauri::{Emitter, Manager};
+#[cfg(target_os = "windows")]
+use tauri::image::Image;
 use tauri_plugin_autostart::MacosLauncher;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Initialize logging
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "cdp_bridge=debug,info".into()),
-        ))
-        .with(tracing_subscriber::fmt::layer())
-        .init();
+    // Initialize logging with file output
+    // Keep the guard alive for the entire application lifetime
+    let _log_guard = logging::init_logging();
 
     tracing::info!("Starting CDP Bridge...");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
@@ -145,6 +144,9 @@ pub fn run() {
             // 开机自启动命令
             commands::get_app_autostart,
             commands::set_app_autostart,
+            // 日志命令
+            commands::get_logs_dir,
+            commands::open_logs_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

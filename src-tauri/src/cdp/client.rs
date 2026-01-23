@@ -91,7 +91,7 @@ impl CDPClient {
         // Send task
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                if write.send(Message::Text(msg)).await.is_err() {
+                if write.send(Message::Text(msg.into())).await.is_err() {
                     break;
                 }
             }
