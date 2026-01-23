@@ -23,6 +23,8 @@ const autoStart = ref(false);
 const loading = ref(false);
 const error = ref('');
 const baseDir = ref('');
+const browsingDirectory = ref(false);
+const browseError = ref('');
 
 const isEdit = computed(() => !!props.instanceId);
 const title = computed(() => (isEdit.value ? '编辑实例' : '创建实例'));
@@ -62,6 +64,11 @@ onMounted(async () => {
 });
 
 async function browseDirectory() {
+  if (browsingDirectory.value) return;
+
+  browsingDirectory.value = true;
+  browseError.value = '';
+
   try {
     const selected = await open({
       directory: true,
@@ -73,6 +80,9 @@ async function browseDirectory() {
     }
   } catch (e) {
     console.error('Failed to open directory picker:', e);
+    browseError.value = '无法打开目录选择器，请直接在输入框中输入路径';
+  } finally {
+    browsingDirectory.value = false;
   }
 }
 
@@ -207,10 +217,13 @@ async function handleSave() {
               <button
                 type="button"
                 class="btn btn-secondary btn-sm flex-shrink-0"
+                :disabled="browsingDirectory"
                 @click="browseDirectory"
                 title="浏览..."
               >
+                <!-- 正常状态：文件夹图标 -->
                 <svg
+                  v-if="!browsingDirectory"
                   class="w-4 h-4"
                   viewBox="0 0 24 24"
                   fill="none"
@@ -221,6 +234,18 @@ async function handleSave() {
                     d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
                   />
                 </svg>
+                <!-- 加载状态：圆形旋转图标 -->
+                <svg
+                  v-else
+                  class="w-4 h-4 animate-spin"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <circle cx="12" cy="12" r="10" stroke-opacity="0.25" />
+                  <path d="M12 2a10 10 0 0 1 10 10" />
+                </svg>
               </button>
             </div>
             <p class="text-xs mt-1" style="color: var(--text-muted)">
@@ -229,6 +254,9 @@ async function handleSave() {
                   ? `留空则自动创建于: ${normalizePath(baseDir)}`
                   : '指定 Chrome 用户数据目录，留空则自动生成'
               }}
+            </p>
+            <p v-if="browseError" class="text-xs mt-1" style="color: var(--status-connecting)">
+              {{ browseError }}
             </p>
           </div>
 
