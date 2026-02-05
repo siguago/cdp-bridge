@@ -211,7 +211,20 @@ impl ChromeManager {
         cmd.arg(format!("--remote-debugging-port={}", instance.port))
             .arg(format!("--user-data-dir={}", normalized_user_data_dir))
             .arg("--no-first-run")
-            .arg("--no-default-browser-check");
+            .arg("--no-default-browser-check")
+            // 反检测参数
+            .arg("--disable-blink-features=AutomationControlled") // 隐藏 navigator.webdriver
+            .arg("--disable-infobars") // 隐藏"Chrome 正受到自动测试软件的控制"提示栏
+            // 防止后台 Tab 被节流，保持页面活跃
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-renderer-backgrounding")
+            // 其他有用的参数
+            .arg("--disable-hang-monitor") // 禁用页面无响应检测
+            .arg("--disable-prompt-on-repost") // 禁用重新提交表单确认
+            .arg("--disable-sync") // 禁用 Chrome 同步
+            .arg("--metrics-recording-only") // 禁用指标上报
+            .arg("--no-pings"); // 禁用超链接审计 ping
 
         // 平台特定配置
         #[cfg(target_os = "windows")]
