@@ -154,11 +154,11 @@ pub async fn start_chrome_instance(
             state.chrome_manager.start_instance(&inst).await?;
 
             // If tunnel is connected, register the Chrome instance
-            if let Some(bridge_id) = state.tunnel_client.get_bridge_id() {
-                let chrome_id = format!("chrome-{}-{}", bridge_id, inst.port);
+            if state.tunnel_client.get_bridge_id().is_some() {
+                let chrome_id = crate::tunnel::client::generate_stable_chrome_id_pub(&state.machine_uuid, &inst.user_data_dir);
                 if let Err(e) = state
                     .tunnel_client
-                    .register_chrome(&chrome_id, "127.0.0.1", inst.port)
+                    .register_chrome(&chrome_id, "127.0.0.1", inst.port, &inst.user_data_dir)
                     .await
                 {
                     // Registration failure should not fail the start operation
@@ -197,8 +197,8 @@ pub async fn stop_chrome_instance(
 
     // If tunnel is connected and instance exists, unregister the Chrome first
     if let Some(ref inst) = instance {
-        if let Some(bridge_id) = state.tunnel_client.get_bridge_id() {
-            let chrome_id = format!("chrome-{}-{}", bridge_id, inst.port);
+        if state.tunnel_client.get_bridge_id().is_some() {
+            let chrome_id = crate::tunnel::client::generate_stable_chrome_id_pub(&state.machine_uuid, &inst.user_data_dir);
             if let Err(e) = state.tunnel_client.unregister_chrome(&chrome_id).await {
                 // Unregistration failure should not fail the stop operation
                 tracing::warn!(
@@ -261,6 +261,7 @@ pub async fn connect_tunnel(
             &server_url,
             &auth_key,
             &client_name,
+            &state.machine_uuid,
             Some(app_handle),
             Some(state.chrome_manager.clone()),
             Some(state.config.clone()),

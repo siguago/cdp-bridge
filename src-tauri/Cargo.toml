@@ -41,6 +41,7 @@ hmac = "0.12"
 sha2 = "0.10"
 rand = "0.9"
 hex = "0.4"
+mac_address = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -57,6 +57,7 @@ struct ReconnectParams {
     server_url: String,
     auth_key: String,
     bridge_name: String,
+    machine_uuid: String,
     app_handle: Option<AppHandle>,
     chrome_manager: Option<Arc<ChromeManager>>,
     config: Option<Arc<RwLock<AppConfig>>>,
@@ -91,6 +92,7 @@ impl TunnelClient {
         server_url: &str,
         auth_key: &str,
         bridge_name: &str,
+        machine_uuid: &str,
         app_handle: Option<AppHandle>,
         chrome_manager: Option<Arc<ChromeManager>>,
         config: Option<Arc<RwLock<AppConfig>>>,
@@ -109,6 +111,7 @@ impl TunnelClient {
             server_url: server_url.to_string(),
             auth_key: auth_key.to_string(),
             bridge_name: bridge_name.to_string(),
+            machine_uuid: machine_uuid.to_string(),
             app_handle: app_handle.clone(),
             chrome_manager: chrome_manager.clone(),
             config: config.clone(),
@@ -166,6 +169,7 @@ impl TunnelClient {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 timestamp,
                 nonce,
+                machine_id: get_machine_id(),
             })),
         };
         let auth_bytes = auth_msg.encode_to_vec();
@@ -210,7 +214,7 @@ impl TunnelClient {
             }
         };
 
-        let auth_bridge_id = match auth_result.payload {
+        let _auth_bridge_id = match auth_result.payload {
             Some(Payload::AuthResult(AuthResult {
                 success: true,
                 bridge_id,
@@ -261,12 +265,13 @@ impl TunnelClient {
                 let instances = config.read().chrome_instances.clone();
                 for instance in instances {
                     if manager.is_instance_running(&instance.id) {
-                        let chrome_id = format!("chrome-{}-{}", auth_bridge_id, instance.port);
+                        let chrome_id = generate_stable_chrome_id(&params.machine_uuid, &instance.user_data_dir);
                         let reg_msg = TunnelMessage {
                             payload: Some(Payload::RegisterChrome(RegisterChrome {
                                 chrome_id: chrome_id.clone(),
                                 host: "127.0.0.1".to_string(),
                                 port: instance.port as u32,
+                                user_data_dir: instance.user_data_dir.clone(),
                             })),
                         };
                         let reg_bytes = reg_msg.encode_to_vec();
@@ -493,6 +498,7 @@ impl TunnelClient {
                             version: env!("CARGO_PKG_VERSION").to_string(),
                             timestamp,
                             nonce,
+                            machine_id: get_machine_id(),
                         })),
                     };
                     let auth_bytes = auth_msg.encode_to_vec();
@@ -553,12 +559,13 @@ impl TunnelClient {
                                     let instances = config.read().chrome_instances.clone();
                                     for instance in instances {
                                         if manager.is_instance_running(&instance.id) {
-                                            let chrome_id = format!("chrome-{}-{}", bridge_id, instance.port);
+                                            let chrome_id = generate_stable_chrome_id(&params.machine_uuid, &instance.user_data_dir);
                                             let reg_msg = TunnelMessage {
                                                 payload: Some(Payload::RegisterChrome(RegisterChrome {
                                                     chrome_id: chrome_id.clone(),
                                                     host: "127.0.0.1".to_string(),
                                                     port: instance.port as u32,
+                                                    user_data_dir: instance.user_data_dir.clone(),
                                                 })),
                                             };
                                             let reg_bytes = reg_msg.encode_to_vec();
@@ -1033,7 +1040,7 @@ impl TunnelClient {
     }
 
     /// Register a Chrome instance with the tunnel server
-    pub async fn register_chrome(&self, chrome_id: &str, host: &str, port: u16) -> Result<()> {
+    pub async fn register_chrome(&self, chrome_id: &str, host: &str, port: u16, user_data_dir: &str) -> Result<()> {
         let sender = self.sender.read().clone();
         if let Some(tx) = sender {
             let msg = TunnelMessage {
@@ -1041,6 +1048,7 @@ impl TunnelClient {
                     chrome_id: chrome_id.to_string(),
                     host: host.to_string(),
                     port: port as u32,
+                    user_data_dir: user_data_dir.to_string(),
                 })),
             };
             tx.send(msg)
@@ -1179,6 +1187,42 @@ impl TunnelClient {
             Ok(())
         }
     }
+}
+
+/// Get machine identifier for display purposes (prefer MAC address, fallback to hostname)
+/// NOTE: This is only used in Auth.machine_id for server-side display/debugging.
+/// For chrome_id generation, use the persisted machine_uuid instead.
+fn get_machine_id() -> String {
+    match mac_address::get_mac_address() {
+        Ok(Some(mac)) => mac.to_string(),
+        _ => hostname::get()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "unknown".to_string()),
+    }
+}
+
+/// Normalize a file path for stable hashing (pure string, no filesystem access)
+/// - Trim trailing slashes
+/// - On Windows: normalize backslashes to forward slashes
+fn normalize_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    normalized.trim_end_matches('/').to_string()
+}
+
+/// Generate a stable chrome_id (public API)
+pub fn generate_stable_chrome_id_pub(machine_uuid: &str, user_data_dir: &str) -> String {
+    generate_stable_chrome_id(machine_uuid, user_data_dir)
+}
+
+/// Generate a stable chrome_id based on persisted machine UUID and user_data_dir
+/// Format: chr-{sha256(machine_uuid + ":" + normalized_user_data_dir)[:16]}
+fn generate_stable_chrome_id(machine_uuid: &str, user_data_dir: &str) -> String {
+    use sha2::{Sha256, Digest};
+    let normalized = normalize_path(user_data_dir);
+    let input = format!("{}:{}", machine_uuid, normalized);
+    let hash = Sha256::digest(input.as_bytes());
+    let hex_str = hex::encode(hash);
+    format!("chr-{}", &hex_str[..16])
 }
 
 fn current_timestamp() -> u64 {

@@ -230,6 +230,19 @@ impl Database {
         Ok(())
     }
 
+    /// 获取或创建持久化的 machine UUID
+    /// 首次调用时生成随机 UUID 并存入 app_config，后续直接读取
+    pub fn get_or_create_machine_uuid(&self) -> Result<String> {
+        const KEY: &str = "machine_uuid";
+        if let Some(uuid) = self.get_config_value(KEY)? {
+            return Ok(uuid);
+        }
+        let uuid = uuid::Uuid::new_v4().to_string();
+        self.set_config_value(KEY, &uuid)?;
+        tracing::info!("Generated new machine UUID: {}", uuid);
+        Ok(uuid)
+    }
+
     /// 删除配置值
     #[allow(dead_code)] // Available for future use
     pub fn delete_config_value(&self, key: &str) -> Result<()> {

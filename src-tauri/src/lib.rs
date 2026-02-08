@@ -235,11 +235,11 @@ async fn chrome_process_monitor(app_handle: tauri::AppHandle) {
                 );
 
                 // If tunnel is connected, register the restarted Chrome instance
-                if let Some(bridge_id) = state.tunnel_client.get_bridge_id() {
-                    let chrome_id = format!("chrome-{}-{}", bridge_id, instance.port);
+                if state.tunnel_client.get_bridge_id().is_some() {
+                    let chrome_id = tunnel::client::generate_stable_chrome_id_pub(&state.machine_uuid, &instance.user_data_dir);
                     if let Err(e) = state
                         .tunnel_client
-                        .register_chrome(&chrome_id, "127.0.0.1", instance.port)
+                        .register_chrome(&chrome_id, "127.0.0.1", instance.port, &instance.user_data_dir)
                         .await
                     {
                         tracing::warn!(
@@ -297,6 +297,7 @@ async fn auto_connect_tunnel(app_handle: tauri::AppHandle) {
             &server_url,
             &auth_key,
             &client_name,
+            &state.machine_uuid,
             Some(app_handle.clone()),
             Some(state.chrome_manager.clone()),
             Some(state.config.clone()),

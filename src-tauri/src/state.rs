@@ -11,6 +11,7 @@ pub struct AppState {
     pub tunnel_client: Arc<TunnelClient>,
     pub config: Arc<RwLock<AppConfig>>,
     pub database: Arc<Mutex<Database>>,
+    pub machine_uuid: String,
 }
 
 impl AppState {
@@ -38,11 +39,16 @@ impl AppState {
         // 加载配置（主要用于服务器 URL、auth key 等非实例设置）
         let config = Self::load_config_from_db(&database);
 
+        // 获取或创建持久化的 machine UUID
+        let machine_uuid = database.get_or_create_machine_uuid()
+            .expect("Failed to get or create machine UUID");
+
         Self {
             chrome_manager: Arc::new(ChromeManager::new()),
             tunnel_client: Arc::new(TunnelClient::new()),
             config: Arc::new(RwLock::new(config)),
             database: Arc::new(Mutex::new(database)),
+            machine_uuid,
         }
     }
 
