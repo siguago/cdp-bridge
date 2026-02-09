@@ -4,7 +4,7 @@ fn main() {
 
     // Protobuf code generation
     prost_build::compile_protos(
-        &["../../proto/tunnel.proto"],
-        &["../../proto/"],
+        &["proto/tunnel.proto"],
+        &["proto/"],
     ).expect("Failed to compile protos");
 }
