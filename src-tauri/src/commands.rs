@@ -318,10 +318,17 @@ pub async fn test_tunnel_connection(
     };
 
     // 添加认证头
-    request.headers_mut().insert(
-        "Authorization",
-        format!("Bearer {}", auth_key).parse().unwrap(),
-    );
+    let header_value = match format!("Bearer {}", auth_key).parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(TestConnectionResult {
+                success: false,
+                latency_ms: None,
+                error: Some("Invalid auth key for HTTP header".to_string()),
+            });
+        }
+    };
+    request.headers_mut().insert("Authorization", header_value);
 
     // 尝试连接（5秒超时）
     let connect_result = tokio::time::timeout(

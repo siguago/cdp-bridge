@@ -1,6 +1,6 @@
 mod chrome;
 mod cdp;
-mod proto;
+mod protocol;
 mod tunnel;
 mod commands;
 mod config;

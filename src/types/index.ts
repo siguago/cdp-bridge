@@ -42,9 +42,10 @@ export interface TunnelStatus {
   reconnecting: boolean
   reconnectAttempts: number
   nextRetryMs: number
-  clientId?: string
+  bridgeId?: string
   latencyMs?: number
   serverUrl?: string
+  stateVersion?: number
 }
 
 // 配置相关类型

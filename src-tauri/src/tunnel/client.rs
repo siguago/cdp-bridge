@@ -1,6 +1,5 @@
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
-use prost::Message;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,11 +12,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use crate::chrome::ChromeManager;
 use crate::config::AppConfig;
 use crate::error::{AppError, Result};
-use crate::proto::{
-    tunnel_message::Payload, Auth, AuthResult, ChromeRegistered, ChromeStateInfo, Close,
-    CloseReason, Connect, ConnectAck, Data, Heartbeat, HeartbeatAck, HealthCheck,
-    HealthCheckResult, RegisterChrome, StateSync, StateSyncAck, TunnelMessage, UnregisterChrome,
-};
+use crate::protocol;
 
 /// Tunnel connection state
 #[derive(Debug, Clone, Default)]
@@ -35,20 +30,24 @@ pub struct TunnelState {
 
 /// Chrome instance registration info
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Fields used for tracking registered Chrome instances
 struct ChromeRegistration {
     chrome_id: String,
     host: String,
     port: u16,
+    user_data_dir: String,
     local_port: Option<u32>,
 }
 
 /// Active TCP connection to Chrome
-#[allow(dead_code)] // Fields used for tracking active TCP connections
 struct TcpConnection {
+    #[allow(dead_code)]
     connection_id: String,
-    chrome_id: String,
     tx: mpsc::Sender<Vec<u8>>,
+}
+
+/// Outgoing message: either a JSON message or raw binary bytes
+enum OutMsg {
+    Bytes(Vec<u8>),
 }
 
 /// Parameters for reconnection
@@ -65,12 +64,14 @@ struct ReconnectParams {
 
 pub struct TunnelClient {
     state: Arc<RwLock<TunnelState>>,
-    sender: Arc<RwLock<Option<mpsc::Sender<TunnelMessage>>>>,
+    sender: Arc<RwLock<Option<mpsc::Sender<OutMsg>>>>,
     chrome_registrations: Arc<RwLock<HashMap<String, ChromeRegistration>>>,
     tcp_connections: Arc<RwLock<HashMap<String, TcpConnection>>>,
     shutdown: Arc<RwLock<Option<mpsc::Sender<()>>>>,
     manually_disconnected: Arc<RwLock<bool>>,
     reconnect_params: Arc<RwLock<Option<ReconnectParams>>>,
+    /// Generation counter — incremented on each connect() call to invalidate stale reconnect loops.
+    generation: Arc<RwLock<u64>>,
 }
 
 impl TunnelClient {
@@ -83,6 +84,7 @@ impl TunnelClient {
             shutdown: Arc::new(RwLock::new(None)),
             manually_disconnected: Arc::new(RwLock::new(false)),
             reconnect_params: Arc::new(RwLock::new(None)),
+            generation: Arc::new(RwLock::new(0)),
         }
     }
 
@@ -97,14 +99,21 @@ impl TunnelClient {
         chrome_manager: Option<Arc<ChromeManager>>,
         config: Option<Arc<RwLock<AppConfig>>>,
     ) -> Result<()> {
-        // Reset manually_disconnected flag for new connection
-        *self.manually_disconnected.write() = false;
+        // Increment generation to invalidate any running reconnect loop
+        let new_gen = {
+            let mut g = self.generation.write();
+            *g += 1;
+            *g
+        };
 
-        // Disconnect existing connection first
+        // Disconnect existing connection
         let shutdown_tx = self.shutdown.write().take();
         if let Some(tx) = shutdown_tx {
             let _ = tx.send(()).await;
         }
+
+        // Safe to reset now — stale loop will see wrong generation and exit
+        *self.manually_disconnected.write() = false;
 
         // Store reconnect params
         let params = ReconnectParams {
@@ -119,11 +128,11 @@ impl TunnelClient {
         *self.reconnect_params.write() = Some(params.clone());
 
         // Perform the actual connection
-        self.connect_internal(params).await
+        self.connect_internal(params, new_gen).await
     }
 
     /// Internal connection method
-    async fn connect_internal(&self, params: ReconnectParams) -> Result<()> {
+    async fn connect_internal(&self, params: ReconnectParams, gen: u64) -> Result<()> {
         // Clean up all previous state completely
         *self.sender.write() = None;
         self.chrome_registrations.write().clear();
@@ -153,7 +162,7 @@ impl TunnelClient {
         tracing::info!("WebSocket connected, sending auth...");
         let (mut write, mut read) = ws_stream.split();
 
-        // Send authentication with HMAC signature (Phase 2.2)
+        // Send authentication with HMAC signature
         let timestamp = current_timestamp();
         let nonce = generate_nonce();
         let signature = generate_hmac_signature(
@@ -162,225 +171,99 @@ impl TunnelClient {
             timestamp,
             &params.bridge_name,
         );
-        let auth_msg = TunnelMessage {
-            payload: Some(Payload::Auth(Auth {
-                key: signature,
-                bridge_name: params.bridge_name.clone(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                timestamp,
-                nonce,
-                machine_id: get_machine_id(),
-            })),
-        };
-        let auth_bytes = auth_msg.encode_to_vec();
-        tracing::debug!("Auth message size: {} bytes", auth_bytes.len());
+        let auth_bytes = protocol::encode(protocol::MSG_AUTH, &protocol::Auth {
+            key: signature,
+            bridge_name: params.bridge_name.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            timestamp,
+            nonce,
+            machine_id: get_machine_id(),
+        });
         write
             .send(WsMessage::Binary(auth_bytes.into()))
             .await
-            .map_err(|e| {
-                tracing::error!("Failed to send auth: {}", e);
-                AppError::TunnelConnectionFailed(e.to_string())
-            })?;
+            .map_err(|e| AppError::TunnelConnectionFailed(e.to_string()))?;
         tracing::info!("Auth sent, waiting for response...");
 
         // Wait for auth response
         let auth_response = tokio::time::timeout(Duration::from_secs(10), read.next())
             .await
-            .map_err(|_| {
-                tracing::error!("Auth timeout - no response within 10 seconds");
-                AppError::TunnelAuthFailed("Authentication timeout".to_string())
-            })?
-            .ok_or_else(|| {
-                tracing::error!("Connection closed before auth response");
-                AppError::TunnelAuthFailed("Connection closed".to_string())
-            })?
-            .map_err(|e| {
-                tracing::error!("WebSocket error during auth: {}", e);
-                AppError::TunnelAuthFailed(e.to_string())
-            })?;
+            .map_err(|_| AppError::TunnelAuthFailed("Authentication timeout".to_string()))?
+            .ok_or_else(|| AppError::TunnelAuthFailed("Connection closed".to_string()))?
+            .map_err(|e| AppError::TunnelAuthFailed(e.to_string()))?;
 
-        tracing::debug!("Received auth response");
-        let auth_result = match auth_response {
+        let auth_result: protocol::AuthResult = match auth_response {
             WsMessage::Binary(data) => {
-                tracing::debug!("Response size: {} bytes", data.len());
-                TunnelMessage::decode(data.as_ref()).map_err(|e| {
-                    tracing::error!("Failed to decode auth response: {}", e);
-                    AppError::TunnelAuthFailed(e.to_string())
-                })?
+                let (msg_type, payload) = protocol::decode(&data)
+                    .ok_or_else(|| AppError::TunnelAuthFailed("Empty response".to_string()))?;
+                if msg_type != protocol::MSG_AUTH_RESULT {
+                    return Err(AppError::TunnelAuthFailed("Unexpected response type".to_string()));
+                }
+                serde_json::from_slice(payload)
+                    .map_err(|e| AppError::TunnelAuthFailed(e.to_string()))?
             }
-            other => {
-                tracing::error!("Unexpected response type: {:?}", other);
-                return Err(AppError::TunnelAuthFailed("Invalid response".to_string()));
-            }
+            _ => return Err(AppError::TunnelAuthFailed("Invalid response".to_string())),
         };
 
-        let _auth_bridge_id = match auth_result.payload {
-            Some(Payload::AuthResult(AuthResult {
-                success: true,
-                bridge_id,
-                ..
-            })) => {
-                let mut state = self.state.write();
-                state.connected = true;
-                state.reconnecting = false;
-                state.reconnect_attempts = 0;
-                state.next_retry_ms = 0;
-                state.bridge_id = Some(bridge_id.clone());
-                state.server_url = Some(params.server_url.clone());
-                tracing::info!("Authenticated successfully, bridge_id: {}", bridge_id);
-                bridge_id
-            }
-            Some(Payload::AuthResult(AuthResult {
-                success: false,
-                error,
-                ..
-            })) => {
-                return Err(AppError::TunnelAuthFailed(error));
-            }
-            _ => {
-                return Err(AppError::TunnelAuthFailed("Unexpected response".to_string()));
-            }
-        };
+        if !auth_result.success {
+            return Err(AppError::TunnelAuthFailed(auth_result.error));
+        }
+
+        {
+            let mut state = self.state.write();
+            state.connected = true;
+            state.reconnecting = false;
+            state.reconnect_attempts = 0;
+            state.next_retry_ms = 0;
+            state.bridge_id = Some(auth_result.bridge_id.clone());
+            state.server_url = Some(params.server_url.clone());
+        }
+        tracing::info!("Authenticated successfully, bridge_id: {}", auth_result.bridge_id);
 
         // Create message channels
-        let (tx, mut rx) = mpsc::channel::<TunnelMessage>(100);
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+        let (tx, rx) = mpsc::channel::<OutMsg>(100);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
 
         *self.sender.write() = Some(tx.clone());
         *self.shutdown.write() = Some(shutdown_tx);
 
-        // Clone for spawned task
-        let state = self.state.clone();
-        let chrome_registrations = self.chrome_registrations.clone();
-        let tcp_connections = self.tcp_connections.clone();
-        let manually_disconnected = self.manually_disconnected.clone();
-        let app_handle_clone = params.app_handle.clone();
-        let sender_clone = self.sender.clone();
-        let reconnect_params = self.reconnect_params.clone();
-        let shutdown_arc = self.shutdown.clone();
-
         // Register Chrome instances after authentication
-        if let Some(ref manager) = params.chrome_manager {
-            if let Some(ref config) = params.config {
-                let instances = config.read().chrome_instances.clone();
-                for instance in instances {
-                    if manager.is_instance_running(&instance.id) {
-                        let chrome_id = generate_stable_chrome_id(&params.machine_uuid, &instance.user_data_dir);
-                        let reg_msg = TunnelMessage {
-                            payload: Some(Payload::RegisterChrome(RegisterChrome {
-                                chrome_id: chrome_id.clone(),
-                                host: "127.0.0.1".to_string(),
-                                port: instance.port as u32,
-                                user_data_dir: instance.user_data_dir.clone(),
-                            })),
-                        };
-                        let reg_bytes = reg_msg.encode_to_vec();
-                        if write.send(WsMessage::Binary(reg_bytes.into())).await.is_ok() {
-                            tracing::info!("Registered Chrome instance: {}", chrome_id);
-                            self.chrome_registrations.write().insert(
-                                chrome_id.clone(),
-                                ChromeRegistration {
-                                    chrome_id,
-                                    host: "127.0.0.1".to_string(),
-                                    port: instance.port,
-                                    local_port: None,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        self.register_running_chromes(&params, &mut write).await;
 
         // Emit connected event
         if let Some(ref handle) = params.app_handle {
             let _ = handle.emit("tunnel-connected", serde_json::json!({}));
         }
 
+        // Clone shared state for spawned task
+        let state = self.state.clone();
+        let chrome_registrations = self.chrome_registrations.clone();
+        let tcp_connections = self.tcp_connections.clone();
+        let manually_disconnected = self.manually_disconnected.clone();
+        let sender_clone = self.sender.clone();
+        let reconnect_params = self.reconnect_params.clone();
+        let shutdown_arc = self.shutdown.clone();
+        let generation = self.generation.clone();
+        let app_handle_clone = params.app_handle.clone();
+
         // Spawn message handling task
         tokio::spawn(async move {
-            let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
-            let mut disconnect_reason: Option<String> = None;
-
-            loop {
-                tokio::select! {
-                    // Shutdown signal
-                    _ = shutdown_rx.recv() => {
-                        tracing::info!("Tunnel shutdown signal received");
-                        break;
-                    }
-
-                    // Heartbeat
-                    _ = heartbeat_interval.tick() => {
-                        let msg = TunnelMessage {
-                            payload: Some(Payload::Heartbeat(Heartbeat {
-                                timestamp: current_timestamp(),
-                                chrome_status: vec![],
-                            })),
-                        };
-                        let bytes = msg.encode_to_vec();
-                        if write.send(WsMessage::Binary(bytes.into())).await.is_err() {
-                            disconnect_reason = Some("Failed to send heartbeat".to_string());
-                            break;
-                        }
-                    }
-
-                    // Outgoing messages
-                    Some(msg) = rx.recv() => {
-                        let bytes = msg.encode_to_vec();
-                        if write.send(WsMessage::Binary(bytes.into())).await.is_err() {
-                            disconnect_reason = Some("Failed to send message".to_string());
-                            break;
-                        }
-                    }
-
-                    // Incoming messages
-                    Some(result) = read.next() => {
-                        match result {
-                            Ok(WsMessage::Binary(data)) => {
-                                if let Ok(msg) = TunnelMessage::decode(data.as_ref()) {
-                                    Self::handle_message(
-                                        msg,
-                                        &sender_clone,
-                                        &state,
-                                        &chrome_registrations,
-                                        &tcp_connections,
-                                    ).await;
-                                } else {
-                                    tracing::warn!("Failed to parse tunnel message");
-                                }
-                            }
-                            Ok(WsMessage::Close(_)) => {
-                                tracing::info!("Server closed connection");
-                                disconnect_reason = Some("Server closed connection".to_string());
-                                break;
-                            }
-                            Err(e) => {
-                                tracing::error!("WebSocket error: {}", e);
-                                disconnect_reason = Some(e.to_string());
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
+            let disconnect_reason = Self::run_message_loop(
+                &mut write, &mut read, rx, shutdown_rx,
+                &sender_clone, &state, &chrome_registrations, &tcp_connections,
+            ).await;
 
             // Update state on disconnect
             {
-                let mut state = state.write();
-                state.connected = false;
-                state.bridge_id = None;
+                let mut s = state.write();
+                s.connected = false;
+                s.bridge_id = None;
             }
-            tracing::info!("Tunnel disconnected");
-
-            // Close all TCP connections
             tcp_connections.write().clear();
 
-            // Check if we should reconnect
-            let should_reconnect = !*manually_disconnected.read();
+            // Check if we should reconnect (not manual disconnect, same generation)
+            let should_reconnect = !*manually_disconnected.read() && *generation.read() == gen;
             if should_reconnect {
-                // Emit connection lost event
                 if let Some(ref handle) = app_handle_clone {
                     let _ = handle.emit(
                         "tunnel-connection-lost",
@@ -390,15 +273,9 @@ impl TunnelClient {
                     );
                 }
 
-                // Start reconnection loop
                 Self::reconnect_loop(
-                    state,
-                    sender_clone,
-                    chrome_registrations,
-                    tcp_connections,
-                    manually_disconnected,
-                    reconnect_params,
-                    shutdown_arc,
+                    gen, state, sender_clone, chrome_registrations, tcp_connections,
+                    manually_disconnected, reconnect_params, shutdown_arc, generation,
                     app_handle_clone,
                 ).await;
             }
@@ -407,18 +284,93 @@ impl TunnelClient {
         Ok(())
     }
 
+    /// Unified message loop — used for both initial connection and reconnections.
+    /// Returns the disconnect reason (if any).
+    async fn run_message_loop(
+        write: &mut futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+            WsMessage,
+        >,
+        read: &mut futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        >,
+        mut rx: mpsc::Receiver<OutMsg>,
+        mut shutdown_rx: mpsc::Receiver<()>,
+        sender: &Arc<RwLock<Option<mpsc::Sender<OutMsg>>>>,
+        state: &Arc<RwLock<TunnelState>>,
+        chrome_registrations: &Arc<RwLock<HashMap<String, ChromeRegistration>>>,
+        tcp_connections: &Arc<RwLock<HashMap<String, TcpConnection>>>,
+    ) -> Option<String> {
+        let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
+        let mut disconnect_reason: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.recv() => {
+                    tracing::info!("Tunnel shutdown signal received");
+                    break;
+                }
+
+                _ = heartbeat_interval.tick() => {
+                    let bytes = protocol::encode(protocol::MSG_HEARTBEAT, &protocol::Heartbeat {
+                        timestamp: current_timestamp(),
+                        chrome_status: vec![],
+                    });
+                    if write.send(WsMessage::Binary(bytes.into())).await.is_err() {
+                        disconnect_reason = Some("Failed to send heartbeat".to_string());
+                        break;
+                    }
+                }
+
+                Some(msg) = rx.recv() => {
+                    let OutMsg::Bytes(bytes) = msg;
+                    if write.send(WsMessage::Binary(bytes.into())).await.is_err() {
+                        disconnect_reason = Some("Failed to send message".to_string());
+                        break;
+                    }
+                }
+
+                Some(result) = read.next() => {
+                    match result {
+                        Ok(WsMessage::Binary(data)) => {
+                            Self::handle_message(
+                                &data,
+                                sender,
+                                state,
+                                chrome_registrations,
+                                tcp_connections,
+                            ).await;
+                        }
+                        Ok(WsMessage::Close(_)) => {
+                            disconnect_reason = Some("Server closed connection".to_string());
+                            break;
+                        }
+                        Err(e) => {
+                            disconnect_reason = Some(e.to_string());
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        disconnect_reason
+    }
+
     /// Reconnection loop with exponential backoff
     async fn reconnect_loop(
+        my_gen: u64,
         state: Arc<RwLock<TunnelState>>,
-        sender: Arc<RwLock<Option<mpsc::Sender<TunnelMessage>>>>,
+        sender: Arc<RwLock<Option<mpsc::Sender<OutMsg>>>>,
         chrome_registrations: Arc<RwLock<HashMap<String, ChromeRegistration>>>,
         tcp_connections: Arc<RwLock<HashMap<String, TcpConnection>>>,
         manually_disconnected: Arc<RwLock<bool>>,
         reconnect_params: Arc<RwLock<Option<ReconnectParams>>>,
         shutdown: Arc<RwLock<Option<mpsc::Sender<()>>>>,
+        generation: Arc<RwLock<u64>>,
         app_handle: Option<AppHandle>,
     ) {
-        // Update state to reconnecting
         {
             let mut s = state.write();
             s.reconnecting = true;
@@ -429,13 +381,13 @@ impl TunnelClient {
         const MAX_DELAY_MS: u64 = 30000;
 
         loop {
-            if *manually_disconnected.read() {
-                tracing::info!("Manual disconnect detected, stopping reconnect loop");
+            // Check termination conditions
+            if *manually_disconnected.read() || *generation.read() != my_gen {
+                tracing::info!("Reconnect loop stopping (manual disconnect or new generation)");
                 break;
             }
 
-            let params = reconnect_params.read().clone();
-            let params = match params {
+            let params = match reconnect_params.read().clone() {
                 Some(p) => p,
                 None => {
                     tracing::error!("No reconnect params available");
@@ -452,7 +404,6 @@ impl TunnelClient {
             let attempts = state.read().reconnect_attempts;
             tracing::info!("Reconnection attempt {} in {}ms", attempts, delay_ms);
 
-            // Emit reconnecting event
             if let Some(ref handle) = app_handle {
                 let _ = handle.emit(
                     "tunnel-reconnecting",
@@ -463,15 +414,11 @@ impl TunnelClient {
                 );
             }
 
-            // Wait before reconnect
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
-            if *manually_disconnected.read() {
+            if *manually_disconnected.read() || *generation.read() != my_gen {
                 break;
             }
-
-            // Try to reconnect
-            tracing::info!("Attempting to reconnect...");
 
             // Clean up state
             *sender.write() = None;
@@ -482,216 +429,131 @@ impl TunnelClient {
                 Ok((ws_stream, _)) => {
                     let (mut write, mut read) = ws_stream.split();
 
-                    // Send authentication with HMAC signature (Phase 2.2)
+                    // Authenticate
                     let timestamp = current_timestamp();
                     let nonce = generate_nonce();
                     let signature = generate_hmac_signature(
-                        &params.auth_key,
-                        &nonce,
-                        timestamp,
-                        &params.bridge_name,
+                        &params.auth_key, &nonce, timestamp, &params.bridge_name,
                     );
-                    let auth_msg = TunnelMessage {
-                        payload: Some(Payload::Auth(Auth {
-                            key: signature,
-                            bridge_name: params.bridge_name.clone(),
-                            version: env!("CARGO_PKG_VERSION").to_string(),
-                            timestamp,
-                            nonce,
-                            machine_id: get_machine_id(),
-                        })),
-                    };
-                    let auth_bytes = auth_msg.encode_to_vec();
+                    let auth_bytes = protocol::encode(protocol::MSG_AUTH, &protocol::Auth {
+                        key: signature,
+                        bridge_name: params.bridge_name.clone(),
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        timestamp,
+                        nonce,
+                        machine_id: get_machine_id(),
+                    });
 
                     if write.send(WsMessage::Binary(auth_bytes.into())).await.is_err() {
-                        tracing::warn!("Failed to send auth during reconnect");
                         delay_ms = (delay_ms * 2).min(MAX_DELAY_MS);
                         continue;
                     }
 
                     // Wait for auth response
-                    let auth_response = match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        read.next()
+                    let auth_result: protocol::AuthResult = match tokio::time::timeout(
+                        Duration::from_secs(10), read.next()
                     ).await {
                         Ok(Some(Ok(WsMessage::Binary(data)))) => {
-                            match TunnelMessage::decode(data.as_ref()) {
-                                Ok(msg) => msg,
-                                Err(_) => {
-                                    delay_ms = (delay_ms * 2).min(MAX_DELAY_MS);
-                                    continue;
+                            match protocol::decode(&data) {
+                                Some((protocol::MSG_AUTH_RESULT, payload)) => {
+                                    match serde_json::from_slice(payload) {
+                                        Ok(r) => r,
+                                        Err(_) => { delay_ms = (delay_ms * 2).min(MAX_DELAY_MS); continue; }
+                                    }
                                 }
+                                _ => { delay_ms = (delay_ms * 2).min(MAX_DELAY_MS); continue; }
                             }
                         }
-                        _ => {
-                            delay_ms = (delay_ms * 2).min(MAX_DELAY_MS);
-                            continue;
-                        }
+                        _ => { delay_ms = (delay_ms * 2).min(MAX_DELAY_MS); continue; }
                     };
 
-                    match auth_response.payload {
-                        Some(Payload::AuthResult(AuthResult {
-                            success: true,
-                            bridge_id,
-                            ..
-                        })) => {
-                            {
-                                let mut s = state.write();
-                                s.connected = true;
-                                s.reconnecting = false;
-                                s.reconnect_attempts = 0;
-                                s.next_retry_ms = 0;
-                                s.bridge_id = Some(bridge_id.clone());
-                                s.server_url = Some(params.server_url.clone());
-                            }
-                            tracing::info!("Re-authenticated successfully, bridge_id: {}", bridge_id);
+                    if !auth_result.success {
+                        tracing::warn!("Auth failed during reconnect: {}", auth_result.error);
+                        delay_ms = (delay_ms * 2).min(MAX_DELAY_MS);
+                        continue;
+                    }
 
-                            // Create message channels
-                            let (tx, mut rx) = mpsc::channel::<TunnelMessage>(100);
-                            let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+                    {
+                        let mut s = state.write();
+                        s.connected = true;
+                        s.reconnecting = false;
+                        s.reconnect_attempts = 0;
+                        s.next_retry_ms = 0;
+                        s.bridge_id = Some(auth_result.bridge_id.clone());
+                        s.server_url = Some(params.server_url.clone());
+                    }
+                    tracing::info!("Re-authenticated successfully, bridge_id: {}", auth_result.bridge_id);
 
-                            *sender.write() = Some(tx.clone());
-                            *shutdown.write() = Some(shutdown_tx);
+                    // Create message channels
+                    let (tx, rx) = mpsc::channel::<OutMsg>(100);
+                    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
+                    *sender.write() = Some(tx.clone());
+                    *shutdown.write() = Some(shutdown_tx);
 
-                            // Re-register Chrome instances
-                            if let Some(ref manager) = params.chrome_manager {
-                                if let Some(ref config) = params.config {
-                                    let instances = config.read().chrome_instances.clone();
-                                    for instance in instances {
-                                        if manager.is_instance_running(&instance.id) {
-                                            let chrome_id = generate_stable_chrome_id(&params.machine_uuid, &instance.user_data_dir);
-                                            let reg_msg = TunnelMessage {
-                                                payload: Some(Payload::RegisterChrome(RegisterChrome {
-                                                    chrome_id: chrome_id.clone(),
-                                                    host: "127.0.0.1".to_string(),
-                                                    port: instance.port as u32,
-                                                    user_data_dir: instance.user_data_dir.clone(),
-                                                })),
-                                            };
-                                            let reg_bytes = reg_msg.encode_to_vec();
-                                            if write.send(WsMessage::Binary(reg_bytes.into())).await.is_ok() {
-                                                tracing::info!("Re-registered Chrome instance: {}", chrome_id);
-                                                chrome_registrations.write().insert(
-                                                    chrome_id.clone(),
-                                                    ChromeRegistration {
-                                                        chrome_id,
-                                                        host: "127.0.0.1".to_string(),
-                                                        port: instance.port,
-                                                        local_port: None,
-                                                    },
-                                                );
-                                            }
-                                        }
+                    // Re-register Chrome instances
+                    if let Some(ref manager) = params.chrome_manager {
+                        if let Some(ref config) = params.config {
+                            let instances = config.read().chrome_instances.clone();
+                            for instance in instances {
+                                if manager.is_instance_running(&instance.id) {
+                                    let chrome_id = generate_stable_chrome_id(&params.machine_uuid, &instance.user_data_dir);
+                                    let reg_bytes = protocol::encode(protocol::MSG_REGISTER_CHROME, &protocol::RegisterChrome {
+                                        chrome_id: chrome_id.clone(),
+                                        host: "127.0.0.1".to_string(),
+                                        port: instance.port as u32,
+                                        user_data_dir: instance.user_data_dir.clone(),
+                                    });
+                                    if write.send(WsMessage::Binary(reg_bytes.into())).await.is_ok() {
+                                        tracing::info!("Re-registered Chrome instance: {}", chrome_id);
+                                        chrome_registrations.write().insert(
+                                            chrome_id.clone(),
+                                            ChromeRegistration {
+                                                chrome_id,
+                                                host: "127.0.0.1".to_string(),
+                                                port: instance.port,
+                                                user_data_dir: instance.user_data_dir.clone(),
+                                                local_port: None,
+                                            },
+                                        );
                                     }
                                 }
                             }
-
-                            // Emit reconnected event
-                            if let Some(ref handle) = app_handle {
-                                let _ = handle.emit("tunnel-reconnected", serde_json::json!({}));
-                            }
-
-                            // Clone for inner loop
-                            let state_inner = state.clone();
-                            let sender_inner = sender.clone();
-                            let chrome_registrations_inner = chrome_registrations.clone();
-                            let tcp_connections_inner = tcp_connections.clone();
-                            let manually_disconnected_inner = manually_disconnected.clone();
-                            let _reconnect_params_inner = reconnect_params.clone();
-                            let _shutdown_inner = shutdown.clone();
-                            let app_handle_inner = app_handle.clone();
-
-                            // Run message loop (this will block until disconnected)
-                            let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
-                            let mut disconnect_reason: Option<String> = None;
-
-                            loop {
-                                tokio::select! {
-                                    _ = shutdown_rx.recv() => {
-                                        tracing::info!("Tunnel shutdown signal received");
-                                        break;
-                                    }
-
-                                    _ = heartbeat_interval.tick() => {
-                                        let msg = TunnelMessage {
-                                            payload: Some(Payload::Heartbeat(Heartbeat {
-                                                timestamp: current_timestamp(),
-                                                chrome_status: vec![],
-                                            })),
-                                        };
-                                        let bytes = msg.encode_to_vec();
-                                        if write.send(WsMessage::Binary(bytes.into())).await.is_err() {
-                                            disconnect_reason = Some("Failed to send heartbeat".to_string());
-                                            break;
-                                        }
-                                    }
-
-                                    Some(msg) = rx.recv() => {
-                                        let bytes = msg.encode_to_vec();
-                                        if write.send(WsMessage::Binary(bytes.into())).await.is_err() {
-                                            disconnect_reason = Some("Failed to send message".to_string());
-                                            break;
-                                        }
-                                    }
-
-                                    Some(result) = read.next() => {
-                                        match result {
-                                            Ok(WsMessage::Binary(data)) => {
-                                                if let Ok(msg) = TunnelMessage::decode(data.as_ref()) {
-                                                    Self::handle_message(
-                                                        msg,
-                                                        &sender_inner,
-                                                        &state_inner,
-                                                        &chrome_registrations_inner,
-                                                        &tcp_connections_inner,
-                                                    ).await;
-                                                }
-                                            }
-                                            Ok(WsMessage::Close(_)) => {
-                                                disconnect_reason = Some("Server closed connection".to_string());
-                                                break;
-                                            }
-                                            Err(e) => {
-                                                disconnect_reason = Some(e.to_string());
-                                                break;
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Update state on disconnect
-                            {
-                                let mut s = state_inner.write();
-                                s.connected = false;
-                                s.bridge_id = None;
-                            }
-                            tcp_connections_inner.write().clear();
-
-                            // Check if we should continue reconnecting
-                            if *manually_disconnected_inner.read() {
-                                return;
-                            }
-
-                            // Emit connection lost
-                            if let Some(ref handle) = app_handle_inner {
-                                let _ = handle.emit(
-                                    "tunnel-connection-lost",
-                                    serde_json::json!({
-                                        "error": disconnect_reason.unwrap_or_else(|| "Unknown".to_string())
-                                    }),
-                                );
-                            }
-
-                            // Continue reconnection loop with reset delay
-                            delay_ms = 1000;
-                        }
-                        _ => {
-                            tracing::warn!("Auth failed during reconnect");
-                            delay_ms = (delay_ms * 2).min(MAX_DELAY_MS);
                         }
                     }
+
+                    if let Some(ref handle) = app_handle {
+                        let _ = handle.emit("tunnel-reconnected", serde_json::json!({}));
+                    }
+
+                    // Run unified message loop
+                    let disconnect_reason = Self::run_message_loop(
+                        &mut write, &mut read, rx, shutdown_rx,
+                        &sender, &state, &chrome_registrations, &tcp_connections,
+                    ).await;
+
+                    // Disconnected again
+                    {
+                        let mut s = state.write();
+                        s.connected = false;
+                        s.bridge_id = None;
+                    }
+                    tcp_connections.write().clear();
+
+                    if *manually_disconnected.read() || *generation.read() != my_gen {
+                        return;
+                    }
+
+                    if let Some(ref handle) = app_handle {
+                        let _ = handle.emit(
+                            "tunnel-connection-lost",
+                            serde_json::json!({
+                                "error": disconnect_reason.unwrap_or_else(|| "Unknown".to_string())
+                            }),
+                        );
+                    }
+
+                    // Reset delay and continue reconnection loop
+                    delay_ms = 1000;
                 }
                 Err(e) => {
                     tracing::warn!("Reconnection failed: {}", e);
@@ -708,194 +570,200 @@ impl TunnelClient {
         }
     }
 
+    /// Register all running Chrome instances via WebSocket write half.
+    async fn register_running_chromes(
+        &self,
+        params: &ReconnectParams,
+        write: &mut futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+            WsMessage,
+        >,
+    ) {
+        let Some(ref manager) = params.chrome_manager else { return };
+        let Some(ref config) = params.config else { return };
+        let instances = config.read().chrome_instances.clone();
+        for instance in instances {
+            if manager.is_instance_running(&instance.id) {
+                let chrome_id = generate_stable_chrome_id(&params.machine_uuid, &instance.user_data_dir);
+                let reg_bytes = protocol::encode(protocol::MSG_REGISTER_CHROME, &protocol::RegisterChrome {
+                    chrome_id: chrome_id.clone(),
+                    host: "127.0.0.1".to_string(),
+                    port: instance.port as u32,
+                    user_data_dir: instance.user_data_dir.clone(),
+                });
+                if write.send(WsMessage::Binary(reg_bytes.into())).await.is_ok() {
+                    tracing::info!("Registered Chrome instance: {}", chrome_id);
+                    self.chrome_registrations.write().insert(
+                        chrome_id.clone(),
+                        ChromeRegistration {
+                            chrome_id,
+                            host: "127.0.0.1".to_string(),
+                            port: instance.port,
+                            user_data_dir: instance.user_data_dir.clone(),
+                            local_port: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     /// Handle incoming tunnel message
     async fn handle_message(
-        msg: TunnelMessage,
-        sender: &Arc<RwLock<Option<mpsc::Sender<TunnelMessage>>>>,
+        data: &[u8],
+        sender: &Arc<RwLock<Option<mpsc::Sender<OutMsg>>>>,
         state: &Arc<RwLock<TunnelState>>,
         chrome_registrations: &Arc<RwLock<HashMap<String, ChromeRegistration>>>,
         tcp_connections: &Arc<RwLock<HashMap<String, TcpConnection>>>,
     ) {
-        match msg.payload {
-            Some(Payload::HeartbeatAck(HeartbeatAck {
-                timestamp,
-                server_time: _,
-            })) => {
-                let now = current_timestamp();
-                let mut state = state.write();
-                state.last_heartbeat = Some(now);
-                state.latency_ms = Some(now.saturating_sub(timestamp));
-            }
+        let Some((msg_type, payload)) = protocol::decode(data) else {
+            tracing::warn!("Failed to decode tunnel message");
+            return;
+        };
 
-            Some(Payload::ChromeRegistered(ChromeRegistered {
-                chrome_id,
-                local_port,
-                success,
-                error,
-            })) => {
-                if success {
-                    if let Some(reg) = chrome_registrations.write().get_mut(&chrome_id) {
-                        reg.local_port = Some(local_port);
-                    }
-                    tracing::info!(
-                        "Chrome registered: {} → server port {}",
-                        chrome_id,
-                        local_port
-                    );
-                } else {
-                    tracing::error!("Failed to register Chrome {}: {}", chrome_id, error);
+        match msg_type {
+            protocol::MSG_HEARTBEAT_ACK => {
+                if let Ok(ack) = serde_json::from_slice::<protocol::HeartbeatAck>(payload) {
+                    let now = current_timestamp();
+                    let mut state = state.write();
+                    state.last_heartbeat = Some(now);
+                    state.latency_ms = Some(now.saturating_sub(ack.timestamp));
                 }
             }
 
-            Some(Payload::Connect(Connect {
-                connection_id,
-                chrome_id,
-            })) => {
-                // Server wants us to connect to a Chrome instance
-                let reg = chrome_registrations.read().get(&chrome_id).cloned();
-
-                if let Some(reg) = reg {
-                    // Spawn TCP connection task
-                    let sender_clone = sender.clone();
-                    let tcp_connections_clone = tcp_connections.clone();
-                    let conn_id = connection_id.clone();
-
-                    tokio::spawn(async move {
-                        match TcpStream::connect(format!("{}:{}", reg.host, reg.port)).await {
-                            Ok(stream) => {
-                                // Send ConnectAck success
-                                let tx = sender_clone.read().clone();
-                                if let Some(tx) = tx {
-                                    let ack = TunnelMessage {
-                                        payload: Some(Payload::ConnectAck(ConnectAck {
-                                            connection_id: conn_id.clone(),
-                                            success: true,
-                                            error: String::new(),
-                                        })),
-                                    };
-                                    let _ = tx.send(ack).await;
-                                }
-
-                                // Handle TCP connection
-                                Self::handle_tcp_connection(
-                                    conn_id,
-                                    stream,
-                                    sender_clone,
-                                    tcp_connections_clone,
-                                )
-                                .await;
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "Failed to connect to Chrome {}: {}",
-                                    chrome_id,
-                                    e
-                                );
-                                let tx = sender_clone.read().clone();
-                                if let Some(tx) = tx {
-                                    let ack = TunnelMessage {
-                                        payload: Some(Payload::ConnectAck(ConnectAck {
-                                            connection_id: conn_id,
-                                            success: false,
-                                            error: e.to_string(),
-                                        })),
-                                    };
-                                    let _ = tx.send(ack).await;
-                                }
-                            }
+            protocol::MSG_CHROME_REGISTERED => {
+                if let Ok(msg) = serde_json::from_slice::<protocol::ChromeRegistered>(payload) {
+                    if msg.success {
+                        if let Some(reg) = chrome_registrations.write().get_mut(&msg.chrome_id) {
+                            reg.local_port = Some(msg.local_port);
                         }
+                        tracing::info!("Chrome registered: {} → server port {}", msg.chrome_id, msg.local_port);
+                    } else {
+                        tracing::error!("Failed to register Chrome {}: {}", msg.chrome_id, msg.error);
+                    }
+                }
+            }
+
+            protocol::MSG_CONNECT => {
+                if let Ok(msg) = serde_json::from_slice::<protocol::Connect>(payload) {
+                    let reg = chrome_registrations.read().get(&msg.chrome_id).cloned();
+                    if let Some(reg) = reg {
+                        let sender_clone = sender.clone();
+                        let tcp_connections_clone = tcp_connections.clone();
+                        let conn_id = msg.connection_id.clone();
+
+                        tokio::spawn(async move {
+                            match TcpStream::connect(format!("{}:{}", reg.host, reg.port)).await {
+                                Ok(stream) => {
+                                    // Send ConnectAck success
+                                    Self::send_msg(&sender_clone, protocol::MSG_CONNECT_ACK, &protocol::ConnectAck {
+                                        connection_id: conn_id.clone(),
+                                        success: true,
+                                        error: String::new(),
+                                    }).await;
+
+                                    Self::handle_tcp_connection(
+                                        conn_id, stream, sender_clone, tcp_connections_clone,
+                                    ).await;
+                                }
+                                Err(e) => {
+                                    tracing::error!("Failed to connect to Chrome {}: {}", msg.chrome_id, e);
+                                    Self::send_msg(&sender_clone, protocol::MSG_CONNECT_ACK, &protocol::ConnectAck {
+                                        connection_id: conn_id,
+                                        success: false,
+                                        error: e.to_string(),
+                                    }).await;
+                                }
+                            }
+                        });
+                    } else {
+                        tracing::warn!("Connect request for unknown Chrome: {}", msg.chrome_id);
+                        Self::send_msg(sender, protocol::MSG_CONNECT_ACK, &protocol::ConnectAck {
+                            connection_id: msg.connection_id,
+                            success: false,
+                            error: "Chrome not registered".to_string(),
+                        }).await;
+                    }
+                }
+            }
+
+            protocol::MSG_DATA => {
+                if let Some((conn_id, raw)) = protocol::decode_data(payload) {
+                    let tx = tcp_connections.read().get(conn_id).map(|c| c.tx.clone());
+                    if let Some(tx) = tx {
+                        let _ = tx.send(raw.to_vec()).await;
+                    }
+                }
+            }
+
+            protocol::MSG_CLOSE => {
+                if let Ok(msg) = serde_json::from_slice::<protocol::Close>(payload) {
+                    tcp_connections.write().remove(&msg.connection_id);
+                    tracing::debug!("Connection {} closed by server: {}", msg.connection_id, msg.reason);
+                }
+            }
+
+            protocol::MSG_STATE_SYNC_ACK => {
+                if let Ok(msg) = serde_json::from_slice::<protocol::StateSyncAck>(payload) {
+                    tracing::info!(
+                        "StateSyncAck: success={}, server_version={}, missing={:?}, stale={:?}",
+                        msg.success, msg.server_version, msg.missing_chrome_ids, msg.stale_chrome_ids
+                    );
+                    if msg.success {
+                        state.write().state_version = msg.server_version;
+                    }
+                    // Re-register missing Chrome instances
+                    if !msg.missing_chrome_ids.is_empty() {
+                        // Collect registration data while holding the lock, then release before await
+                        let to_register: Vec<protocol::RegisterChrome> = {
+                            let regs = chrome_registrations.read();
+                            msg.missing_chrome_ids.iter().filter_map(|chrome_id| {
+                                regs.get(chrome_id).map(|reg| protocol::RegisterChrome {
+                                    chrome_id: reg.chrome_id.clone(),
+                                    host: reg.host.clone(),
+                                    port: reg.port as u32,
+                                    user_data_dir: reg.user_data_dir.clone(),
+                                })
+                            }).collect()
+                        };
+                        for reg_msg in &to_register {
+                            Self::send_msg(sender, protocol::MSG_REGISTER_CHROME, reg_msg).await;
+                            tracing::info!("Re-registering missing Chrome: {}", reg_msg.chrome_id);
+                        }
+                    }
+                }
+            }
+
+            protocol::MSG_HEALTH_CHECK => {
+                if let Ok(msg) = serde_json::from_slice::<protocol::HealthCheck>(payload) {
+                    let sender_clone = sender.clone();
+                    let chrome_registrations_clone = chrome_registrations.clone();
+                    tokio::spawn(async move {
+                        let result = Self::perform_health_check(
+                            &msg.chrome_id, msg.check_connectivity, msg.timeout_ms,
+                            &chrome_registrations_clone,
+                        ).await;
+                        Self::send_msg(&sender_clone, protocol::MSG_HEALTH_CHECK_RESULT, &result).await;
                     });
-                } else {
-                    tracing::warn!("Connect request for unknown Chrome: {}", chrome_id);
-                    let tx = sender.read().clone();
-                    if let Some(tx) = tx {
-                        let ack = TunnelMessage {
-                            payload: Some(Payload::ConnectAck(ConnectAck {
-                                connection_id,
-                                success: false,
-                                error: "Chrome not registered".to_string(),
-                            })),
-                        };
-                        let _ = tx.send(ack).await;
-                    }
                 }
-            }
-
-            Some(Payload::Data(Data {
-                connection_id,
-                data,
-            })) => {
-                // Forward data to TCP connection
-                let tx = tcp_connections.read().get(&connection_id).map(|c| c.tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(data).await;
-                }
-            }
-
-            Some(Payload::Close(Close {
-                connection_id,
-                reason,
-            })) => {
-                // Close TCP connection
-                tcp_connections.write().remove(&connection_id);
-                tracing::debug!(
-                    "Connection {} closed by server: {:?}",
-                    connection_id,
-                    reason
-                );
-            }
-
-            Some(Payload::StateSyncAck(StateSyncAck {
-                success,
-                server_version,
-                missing_chrome_ids,
-                stale_chrome_ids,
-            })) => {
-                // Handle state sync acknowledgment (Phase 1.1)
-                tracing::info!(
-                    "StateSyncAck: success={}, server_version={}, missing={:?}, stale={:?}",
-                    success,
-                    server_version,
-                    missing_chrome_ids,
-                    stale_chrome_ids
-                );
-                if success {
-                    state.write().state_version = server_version;
-                }
-                // TODO: Re-register missing Chrome instances if needed
-            }
-
-            Some(Payload::HealthCheck(HealthCheck {
-                chrome_id,
-                check_connectivity,
-                timeout_ms,
-            })) => {
-                // Handle health check request from server (Phase 1.2)
-                let sender_clone = sender.clone();
-                let chrome_registrations_clone = chrome_registrations.clone();
-
-                tokio::spawn(async move {
-                    let result = Self::perform_health_check(
-                        &chrome_id,
-                        check_connectivity,
-                        timeout_ms,
-                        &chrome_registrations_clone,
-                    )
-                    .await;
-
-                    let tx = sender_clone.read().clone();
-                    if let Some(tx) = tx {
-                        let msg = TunnelMessage {
-                            payload: Some(Payload::HealthCheckResult(result)),
-                        };
-                        let _ = tx.send(msg).await;
-                    }
-                });
             }
 
             _ => {
-                tracing::debug!("Unhandled tunnel message");
+                tracing::debug!("Unhandled tunnel message type: 0x{:02x}", msg_type);
             }
+        }
+    }
+
+    /// Helper: send a JSON-encoded message via the sender channel.
+    async fn send_msg<T: serde::Serialize>(
+        sender: &Arc<RwLock<Option<mpsc::Sender<OutMsg>>>>,
+        msg_type: u8,
+        payload: &T,
+    ) {
+        let tx = sender.read().clone();
+        if let Some(tx) = tx {
+            let bytes = protocol::encode(msg_type, payload);
+            let _ = tx.send(OutMsg::Bytes(bytes)).await;
         }
     }
 
@@ -903,7 +771,7 @@ impl TunnelClient {
     async fn handle_tcp_connection(
         connection_id: String,
         stream: TcpStream,
-        sender: Arc<RwLock<Option<mpsc::Sender<TunnelMessage>>>>,
+        sender: Arc<RwLock<Option<mpsc::Sender<OutMsg>>>>,
         tcp_connections: Arc<RwLock<HashMap<String, TcpConnection>>>,
     ) {
         let (mut read_half, mut write_half) = stream.into_split();
@@ -916,7 +784,6 @@ impl TunnelClient {
             connection_id.clone(),
             TcpConnection {
                 connection_id: connection_id.clone(),
-                chrome_id: String::new(),
                 tx,
             },
         );
@@ -925,27 +792,18 @@ impl TunnelClient {
         let sender_read = sender.clone();
         let tcp_connections_read = tcp_connections.clone();
 
-        // Spawn read task (Chrome → Server) with dynamic buffer (Phase 3.2)
+        // Spawn read task (Chrome → Server) with reusable buffer
         let read_task = tokio::spawn(async move {
-            let mut dynamic_buffer = DynamicBuffer::new();
+            let mut buf = vec![0u8; 65536]; // 64KB reusable buffer
             loop {
-                let mut buf = dynamic_buffer.get_buffer();
                 match read_half.read(&mut buf).await {
                     Ok(0) => break, // EOF
                     Ok(n) => {
-                        // Adjust buffer size based on read amount
-                        dynamic_buffer.adjust_for_read(n);
-
-                        // Send data to server
+                        // Binary-encode Data message (hot path — no JSON)
+                        let data = protocol::encode_data(&conn_id_read, &buf[..n]);
                         let tx = sender_read.read().clone();
                         if let Some(tx) = tx {
-                            let msg = TunnelMessage {
-                                payload: Some(Payload::Data(Data {
-                                    connection_id: conn_id_read.clone(),
-                                    data: buf[..n].to_vec(),
-                                })),
-                            };
-                            if tx.send(msg).await.is_err() {
+                            if tx.send(OutMsg::Bytes(data)).await.is_err() {
                                 break;
                             }
                         }
@@ -960,13 +818,11 @@ impl TunnelClient {
             // Send Close to server
             let tx = sender_read.read().clone();
             if let Some(tx) = tx {
-                let msg = TunnelMessage {
-                    payload: Some(Payload::Close(Close {
-                        connection_id: conn_id_read.clone(),
-                        reason: CloseReason::Normal as i32,
-                    })),
-                };
-                let _ = tx.send(msg).await;
+                let close_bytes = protocol::encode(protocol::MSG_CLOSE, &protocol::Close {
+                    connection_id: conn_id_read.clone(),
+                    reason: protocol::CLOSE_REASON_NORMAL.to_string(),
+                });
+                let _ = tx.send(OutMsg::Bytes(close_bytes)).await;
             }
 
             // Remove connection
@@ -1034,7 +890,6 @@ impl TunnelClient {
     }
 
     /// Get the current bridge ID (if connected)
-    /// Returns Some(bridge_id) when connected, None otherwise
     pub fn get_bridge_id(&self) -> Option<String> {
         self.state.read().bridge_id.clone()
     }
@@ -1043,15 +898,13 @@ impl TunnelClient {
     pub async fn register_chrome(&self, chrome_id: &str, host: &str, port: u16, user_data_dir: &str) -> Result<()> {
         let sender = self.sender.read().clone();
         if let Some(tx) = sender {
-            let msg = TunnelMessage {
-                payload: Some(Payload::RegisterChrome(RegisterChrome {
-                    chrome_id: chrome_id.to_string(),
-                    host: host.to_string(),
-                    port: port as u32,
-                    user_data_dir: user_data_dir.to_string(),
-                })),
-            };
-            tx.send(msg)
+            let bytes = protocol::encode(protocol::MSG_REGISTER_CHROME, &protocol::RegisterChrome {
+                chrome_id: chrome_id.to_string(),
+                host: host.to_string(),
+                port: port as u32,
+                user_data_dir: user_data_dir.to_string(),
+            });
+            tx.send(OutMsg::Bytes(bytes))
                 .await
                 .map_err(|_| AppError::TunnelConnectionFailed("Channel closed".to_string()))?;
 
@@ -1061,6 +914,7 @@ impl TunnelClient {
                     chrome_id: chrome_id.to_string(),
                     host: host.to_string(),
                     port,
+                    user_data_dir: user_data_dir.to_string(),
                     local_port: None,
                 },
             );
@@ -1070,17 +924,17 @@ impl TunnelClient {
         }
     }
 
-    /// Perform health check on a Chrome instance (Phase 1.2)
+    /// Perform health check on a Chrome instance
     async fn perform_health_check(
         chrome_id: &str,
         check_connectivity: bool,
         timeout_ms: u32,
         chrome_registrations: &Arc<RwLock<HashMap<String, ChromeRegistration>>>,
-    ) -> HealthCheckResult {
+    ) -> protocol::HealthCheckResult {
         let reg = chrome_registrations.read().get(chrome_id).cloned();
 
         let Some(reg) = reg else {
-            return HealthCheckResult {
+            return protocol::HealthCheckResult {
                 chrome_id: chrome_id.to_string(),
                 healthy: false,
                 latency_ms: 0,
@@ -1089,8 +943,7 @@ impl TunnelClient {
         };
 
         if !check_connectivity {
-            // Just check if registration exists
-            return HealthCheckResult {
+            return protocol::HealthCheckResult {
                 chrome_id: chrome_id.to_string(),
                 healthy: true,
                 latency_ms: 0,
@@ -1098,7 +951,6 @@ impl TunnelClient {
             };
         }
 
-        // Actually test TCP connectivity
         let start = std::time::Instant::now();
         let addr = format!("{}:{}", reg.host, reg.port);
         let timeout = Duration::from_millis(timeout_ms as u64);
@@ -1106,20 +958,20 @@ impl TunnelClient {
         match tokio::time::timeout(timeout, TcpStream::connect(&addr)).await {
             Ok(Ok(_stream)) => {
                 let latency = start.elapsed().as_millis() as u32;
-                HealthCheckResult {
+                protocol::HealthCheckResult {
                     chrome_id: chrome_id.to_string(),
                     healthy: true,
                     latency_ms: latency,
                     error: String::new(),
                 }
             }
-            Ok(Err(e)) => HealthCheckResult {
+            Ok(Err(e)) => protocol::HealthCheckResult {
                 chrome_id: chrome_id.to_string(),
                 healthy: false,
                 latency_ms: 0,
                 error: format!("Connection failed: {}", e),
             },
-            Err(_) => HealthCheckResult {
+            Err(_) => protocol::HealthCheckResult {
                 chrome_id: chrome_id.to_string(),
                 healthy: false,
                 latency_ms: 0,
@@ -1128,70 +980,28 @@ impl TunnelClient {
         }
     }
 
-    /// Send state sync message on reconnect (Phase 1.1)
-    #[allow(dead_code)] // Will be used when state sync feature is implemented
-    async fn send_state_sync(
-        sender: &Arc<RwLock<Option<mpsc::Sender<TunnelMessage>>>>,
-        state: &Arc<RwLock<TunnelState>>,
-        chrome_registrations: &Arc<RwLock<HashMap<String, ChromeRegistration>>>,
-    ) {
-        let chrome_states: Vec<ChromeStateInfo> = chrome_registrations
-            .read()
-            .values()
-            .map(|reg| ChromeStateInfo {
-                chrome_id: reg.chrome_id.clone(),
-                host: reg.host.clone(),
-                port: reg.port as u32,
-                online: true,
-                active_connections: 0,
-                registered_at: current_timestamp(),
-            })
-            .collect();
-
-        let version = state.read().state_version;
-
-        let tx = sender.read().clone();
-        if let Some(tx) = tx {
-            let msg = TunnelMessage {
-                payload: Some(Payload::StateSync(StateSync {
-                    version,
-                    chrome_states,
-                    is_full_sync: true,
-                })),
-            };
-            let _ = tx.send(msg).await;
-            tracing::info!("Sent StateSync with version {}", version);
-        }
-    }
-
     /// Unregister a Chrome instance from the tunnel server
     pub async fn unregister_chrome(&self, chrome_id: &str) -> Result<()> {
         let sender = self.sender.read().clone();
         if let Some(tx) = sender {
-            let msg = TunnelMessage {
-                payload: Some(Payload::UnregisterChrome(UnregisterChrome {
-                    chrome_id: chrome_id.to_string(),
-                })),
-            };
-            tx.send(msg)
+            let bytes = protocol::encode(protocol::MSG_UNREGISTER_CHROME, &protocol::UnregisterChrome {
+                chrome_id: chrome_id.to_string(),
+            });
+            tx.send(OutMsg::Bytes(bytes))
                 .await
                 .map_err(|_| AppError::TunnelConnectionFailed("Channel closed".to_string()))?;
 
-            // Remove from local registrations
             self.chrome_registrations.write().remove(chrome_id);
             tracing::info!("Unregistered Chrome instance: {}", chrome_id);
             Ok(())
         } else {
-            // Not connected, just clean up local state
             self.chrome_registrations.write().remove(chrome_id);
             Ok(())
         }
     }
 }
 
-/// Get machine identifier for display purposes (prefer MAC address, fallback to hostname)
-/// NOTE: This is only used in Auth.machine_id for server-side display/debugging.
-/// For chrome_id generation, use the persisted machine_uuid instead.
+/// Get machine identifier for display purposes
 fn get_machine_id() -> String {
     match mac_address::get_mac_address() {
         Ok(Some(mac)) => mac.to_string(),
@@ -1201,9 +1011,7 @@ fn get_machine_id() -> String {
     }
 }
 
-/// Normalize a file path for stable hashing (pure string, no filesystem access)
-/// - Trim trailing slashes
-/// - On Windows: normalize backslashes to forward slashes
+/// Normalize a file path for stable hashing
 fn normalize_path(path: &str) -> String {
     let normalized = path.replace('\\', "/");
     normalized.trim_end_matches('/').to_string()
@@ -1215,7 +1023,6 @@ pub fn generate_stable_chrome_id_pub(machine_uuid: &str, user_data_dir: &str) ->
 }
 
 /// Generate a stable chrome_id based on persisted machine UUID and user_data_dir
-/// Format: chr-{sha256(machine_uuid + ":" + normalized_user_data_dir)[:16]}
 fn generate_stable_chrome_id(machine_uuid: &str, user_data_dir: &str) -> String {
     use sha2::{Sha256, Digest};
     let normalized = normalize_path(user_data_dir);
@@ -1232,7 +1039,6 @@ fn current_timestamp() -> u64 {
         .as_millis() as u64
 }
 
-/// Generate a random nonce for HMAC authentication
 fn generate_nonce() -> String {
     use rand::Rng;
     let mut rng = rand::rng();
@@ -1240,7 +1046,6 @@ fn generate_nonce() -> String {
     hex::encode(bytes)
 }
 
-/// Generate HMAC signature for authentication (Phase 2.2)
 fn generate_hmac_signature(key: &str, nonce: &str, timestamp: u64, bridge_name: &str) -> String {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
@@ -1252,63 +1057,6 @@ fn generate_hmac_signature(key: &str, nonce: &str, timestamp: u64, bridge_name: 
         .expect("HMAC can take key of any size");
     mac.update(message.as_bytes());
     hex::encode(mac.finalize().into_bytes())
-}
-
-/// Dynamic buffer configuration (Phase 3.2)
-struct DynamicBuffer {
-    size: usize,
-    min_size: usize,
-    max_size: usize,
-    growth_factor: f32,
-    shrink_factor: f32,
-    last_resize: std::time::Instant,
-    resize_cooldown: Duration,
-    total_bytes: u64,
-    resize_count: u32,
-}
-
-impl DynamicBuffer {
-    fn new() -> Self {
-        Self {
-            size: 65536,         // 64KB default
-            min_size: 4096,      // 4KB min
-            max_size: 1048576,   // 1MB max
-            growth_factor: 2.0,
-            shrink_factor: 0.5,
-            last_resize: std::time::Instant::now(),
-            resize_cooldown: Duration::from_secs(5),
-            total_bytes: 0,
-            resize_count: 0,
-        }
-    }
-
-    fn adjust_for_read(&mut self, bytes_read: usize) {
-        self.total_bytes += bytes_read as u64;
-
-        // Only resize after cooldown period
-        if self.last_resize.elapsed() < self.resize_cooldown {
-            return;
-        }
-
-        // If we consistently fill the buffer, grow it
-        if bytes_read >= self.size * 9 / 10 && self.size < self.max_size {
-            self.size = (self.size as f32 * self.growth_factor).min(self.max_size as f32) as usize;
-            self.resize_count += 1;
-            self.last_resize = std::time::Instant::now();
-            tracing::debug!("Buffer grown to {} bytes", self.size);
-        }
-        // If we consistently under-utilize, shrink it
-        else if bytes_read < self.size / 4 && self.size > self.min_size {
-            self.size = (self.size as f32 * self.shrink_factor).max(self.min_size as f32) as usize;
-            self.resize_count += 1;
-            self.last_resize = std::time::Instant::now();
-            tracing::debug!("Buffer shrunk to {} bytes", self.size);
-        }
-    }
-
-    fn get_buffer(&self) -> Vec<u8> {
-        vec![0u8; self.size]
-    }
 }
 
 /// Status for IPC

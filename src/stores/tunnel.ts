@@ -11,7 +11,7 @@ export const useTunnelStore = defineStore('tunnel', () => {
   const reconnecting = ref(false)
   const reconnectAttempts = ref(0)
   const nextRetryMs = ref(0)
-  const clientId = ref<string | null>(null)
+  const bridgeId = ref<string | null>(null)
   const serverUrl = ref<string>('')
   const latency = ref<number | null>(null)
   const loading = ref(false)
@@ -37,7 +37,7 @@ export const useTunnelStore = defineStore('tunnel', () => {
       reconnecting.value = s.reconnecting ?? false
       reconnectAttempts.value = s.reconnectAttempts ?? 0
       nextRetryMs.value = s.nextRetryMs ?? 0
-      clientId.value = s.clientId ?? null
+      bridgeId.value = s.bridgeId ?? null
       latency.value = s.latencyMs ?? null
       serverUrl.value = s.serverUrl ?? ''
       error.value = null
@@ -93,7 +93,7 @@ export const useTunnelStore = defineStore('tunnel', () => {
     reconnecting.value = false
     reconnectAttempts.value = 0
     nextRetryMs.value = 0
-    clientId.value = null
+    bridgeId.value = null
     serverUrl.value = ''
     latency.value = null
     loading.value = false
@@ -138,7 +138,7 @@ export const useTunnelStore = defineStore('tunnel', () => {
     reconnecting,
     reconnectAttempts,
     nextRetryMs,
-    clientId,
+    bridgeId,
     serverUrl,
     latency,
     loading,
